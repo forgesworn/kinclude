@@ -97,10 +97,10 @@ fun ChatScreen(graph: AppGraph, roomId: String, back: () -> Unit, call: () -> Un
     // each new message is receipted before it is shown, never after.
     LaunchedEffect(reading, v.unrevealed) { if (reading && v.unrevealed > 0) runCatching { room.reveal() } }
     LaunchedEffect(v.messages.lastOrNull()?.id) { v.messages.lastOrNull()?.let { graph.markRead(roomId, it.sentAt) } }
-    // No notifications for the room on screen.
-    androidx.compose.runtime.DisposableEffect(roomId) {
+    // No notifications for the room on screen, and only while the app is in front: a chat left open behind the home screen still notifies.
+    androidx.lifecycle.compose.LifecycleResumeEffect(roomId) {
         graph.notifier.visibleRoom = roomId
-        onDispose { if (graph.notifier.visibleRoom == roomId) graph.notifier.visibleRoom = null }
+        onPauseOrDispose { if (graph.notifier.visibleRoom == roomId) graph.notifier.visibleRoom = null }
     }
 
     val startCall = rememberCall(graph, room, onStarted = call)
@@ -136,6 +136,11 @@ fun ChatScreen(graph: AppGraph, roomId: String, back: () -> Unit, call: () -> Un
     ) { padding ->
         Column(Modifier.padding(padding).fillMaxSize()) {
             OversightLines(h, v, names) { people = true }
+            // A call is on and this phone is not in it: say so where it can be joined.
+            v.call?.takeIf { c -> v.reading && c.on.none { it.participant == h.me } }?.let { c ->
+                val video = c.on.any { it.video }
+                ActionCard("${list(c.on.map { names(it.participant) }.distinct())} ${if (c.on.size == 1) "is" else "are"} on a ${if (video) "video" else "voice"} call.", "Join") { startCall(video) }
+            }
             v.stateProblem?.let { Notice("This room changed in a way this phone could not check: $it. It is showing the last state it could check.") }
             if (v.gatedFor.isNotEmpty() && v.unrevealed > 0 && !reading) {
                 val child = v.gatedFor.first()
@@ -245,6 +250,12 @@ private fun OversightLines(h: Household, v: RoomView, names: (String) -> String,
             b.reading.isNotEmpty() && tier == Tier.GROWING_UP -> "${who(b.reading)} can read $child messages here, and everyone sees when they have. · ${tier.title}" to Brand.LeafSoft
             b.reading.isNotEmpty() -> "${who(b.reading)} can see this chat. · ${tier.title}" to Brand.LeafSoft
             b.notReading.isNotEmpty() -> "${who(b.notReading)} can't see this chat. · ${tier.title}" to MaterialTheme.colorScheme.surfaceVariant
+            // A guardian who is in the room as themselves reads it like everyone else here:
+            // still say so, so the line is always there.
+            b.inOwnRight.isNotEmpty() -> {
+                val one = b.inOwnRight.size == 1 && b.inOwnRight.single() != h.me
+                "${who(b.inOwnRight)} ${if (one) "is" else "are"} in this chat, and ${if (one) "reads" else "read"} it like everyone here. · ${tier.title}" to MaterialTheme.colorScheme.surfaceVariant
+            }
             else -> continue
         }
         Surface(Modifier.fillMaxWidth().clickable(onClick = onTap), color = colour) {

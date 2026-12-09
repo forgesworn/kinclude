@@ -59,6 +59,8 @@ data class RoomSecrets(
     val authoritySk: String? = null,
     val epochs: Map<Int, String> = emptyMap(),
     val issued: Map<String, String> = emptyMap(),
+    /** What a phone that joined says in its hello, kept until it is let in, so a restart can say it again. */
+    val hello: List<NostrEvent> = emptyList(),
 )
 
 data class ShownMessage(val id: String, val from: String, val name: String?, val text: String, val sentAt: Long, val epoch: Int, val viaEmergency: Boolean)
@@ -168,6 +170,8 @@ class KincludeRoom(private val opts: RoomOptions) {
     private val escrows = HashMap<String, HeldEscrow>()
     private val emergencies = ArrayList<SignedEmergency>()
     private val hellos = LinkedHashMap<String, Pair<Long, String?>>()
+    /** Why each newcomer was last left waiting: reported once per change, not on every settle. */
+    private val waitReasons = HashMap<String, String>()
     private val removals = ArrayList<Pair<String, String>>()
     private class HeldCall(val r: CallRecord, val epoch: Int)
     private val callRecords = ArrayList<HeldCall>()
@@ -225,6 +229,8 @@ class KincludeRoom(private val opts: RoomOptions) {
     fun secrets(): RoomSecrets = RoomSecrets(
         secret.toHex(), authority, authoritySk?.toHex(),
         epochs.filterKeys { it > 0 }.mapValues { it.value.toHex() }, LinkedHashMap(issued),
+        // Once this phone's person is in the room, the hello has done its work.
+        if (head()?.state?.member(me) != null) emptyList() else opts.secrets.hello,
     )
 
     fun subscribe(listener: () -> Unit): () -> Unit {
@@ -513,13 +519,15 @@ class KincludeRoom(private val opts: RoomOptions) {
 
         for ((pk, hello) in hellos.toList()) {
             if (members.any { it.pk == pk }) continue
-            val proposal = proposals[pk] ?: continue
-            if (pk !in issued || !proposalStands(pk)) continue
+            fun waiting(why: String) { if (waitReasons.put(pk, why) != why) pairingLog("room ${roomId.take(8)}: ${pk.take(8)} waits: $why") }
+            val proposal = proposals[pk] ?: run { waiting("no proposal"); null } ?: continue
+            if (pk !in issued) { waiting("no invitation issued"); continue }
+            if (!proposalStands(pk)) { waiting("proposal no longer stands"); continue }
             val role = if (proposal.p.role == Role.CHILD) MemberRole.CHILD else MemberRole.ADULT
             val entry = StateMember(pk, role, proposal.p.name ?: hello.second, proposal.by, now,
                 book.halvesFor(roomId, pk).map { it.event }, if (role == MemberRole.CHILD) family.statementsFor(pk) else emptyList())
             val verdict = checkNewcomer(s.copy(members = members), entry, now)
-            if (verdict !is Verdict.Ok) continue
+            if (verdict !is Verdict.Ok) { waiting("$verdict"); continue }
             members += entry.copy(approvals = verdict.pairs.flatMap { listOf(it.child.event, it.guardian.event) })
             if (role == MemberRole.CHILD) for (g in proposal.p.guardians) {
                 if (members.none { it.pk == g }) members += StateMember(g, MemberRole.GUARDIAN, null, proposal.by, now)

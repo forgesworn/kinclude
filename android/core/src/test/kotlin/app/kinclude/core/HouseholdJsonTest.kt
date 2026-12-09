@@ -14,7 +14,11 @@ class HouseholdJsonTest {
             name = "Mum", child = false, phoneSecret = "d".repeat(64), family = links,
             children = listOf(KnownChild(sam.pk, "Sam", "e".repeat(64))),
             guardians = emptyList(), contacts = listOf(Contact("f".repeat(64), "Nan", kin = true), Contact("1".repeat(64), null, kin = false)),
-            rooms = listOf(RoomSecrets("2".repeat(64), "3".repeat(64), "4".repeat(64), mapOf(1 to "5".repeat(64), 2 to "6".repeat(64)), mapOf(sam.pk to "7".repeat(64)))),
+            rooms = listOf(
+                RoomSecrets("2".repeat(64), "3".repeat(64), "4".repeat(64), mapOf(1 to "5".repeat(64), 2 to "6".repeat(64)), mapOf(sam.pk to "7".repeat(64))),
+                // A room joined but not yet let into keeps its hello, approvals and all, across a restart.
+                RoomSecrets("8".repeat(64), "9".repeat(64), hello = links),
+            ),
             handled = listOf("x", "y"),
             invites = listOf(PendingInvite("w", env, mum.pk, links, forChild = sam.pk)),
         )

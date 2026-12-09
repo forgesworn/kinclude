@@ -146,7 +146,8 @@ class Notifier(private val context: Context) {
 
     @Suppress("MissingPermission")
     private fun waiting(h: Household) {
-        val count = h.data.invites.size + h.pendingTiers().size
+        // An invitation this phone's own room sent for its own child is passed on by itself: not waiting.
+        val count = h.data.invites.count { !(it.forChild != null && it.sender == h.me) } + h.pendingTiers().size
         val key = "waiting.count"
         val before = prefs.getInt(key, 0)
         prefs.edit().putInt(key, count).apply()

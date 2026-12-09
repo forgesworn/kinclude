@@ -44,7 +44,8 @@ class HouseholdTest {
         val room = mum.createRoom("Home")
         mum.addChild(room, sam.me)
         settle(relay, all)
-        mum.acceptInvite(mum.data.invites.single { it.forChild == sam.me }.id)
+        // Mum's own room invited her own child: it went on to Sam's phone without asking her twice.
+        assertTrue(mum.data.invites.none { it.forChild == sam.me })
         dad.acceptInvite(dad.data.invites.single { it.forChild == sam.me }.id)
         settle(relay, all)
         val samInvite = sam.data.invites.single()

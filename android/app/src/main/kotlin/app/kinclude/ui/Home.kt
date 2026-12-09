@@ -131,10 +131,31 @@ private fun ChatsTab(graph: AppGraph, h: Household, open: (Screen) -> Unit) {
     } ?: return
     val scope = rememberCoroutineScope()
     val names = { pk: String -> nameOf(h, data.views.values, pk) }
-    val rows = data.views.values.sortedWith(compareByDescending<RoomView> { v -> v.messages.lastOrNull()?.sentAt ?: 0 })
+    val rows = data.views.values.sortedWith(compareByDescending<RoomView> { v -> v.messages.lastOrNull()?.sentAt ?: 0L })
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val power = remember { context.getSystemService(android.os.PowerManager::class.java) }
+    var unrestricted by remember { mutableStateOf(power.isIgnoringBatteryOptimizations(context.packageName)) }
+    androidx.lifecycle.compose.LifecycleResumeEffect(Unit) {
+        unrestricted = power.isIgnoringBatteryOptimizations(context.packageName)
+        onPauseOrDispose { }
+    }
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 88.dp)) {
-        // Like Signal's message requests: what is waiting on you comes first.
-        items(h.data.invites, key = { "i" + it.id }) { invite ->
+        // Kinclude has no push server: the phone must let it keep its connections while asleep.
+        if (!unrestricted) item(key = "battery") {
+            Waiting(
+                "Let Kinclude keep running in the background, so messages and calls arrive while the phone is asleep. It is the only way they can: there is no push server.",
+                yes = "Allow" to {
+                    runCatching {
+                        context.startActivity(android.content.Intent(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                            android.net.Uri.parse("package:" + context.packageName)))
+                    }
+                },
+                no = null,
+            )
+        }
+        // Like Signal's message requests: what is waiting on you comes first. (An invitation this
+        // phone's own room sent for its own child is passed on by itself, so it is not shown.)
+        items(h.data.invites.filter { !(it.forChild != null && it.sender == h.me) }, key = { "i" + it.id }) { invite ->
             Waiting(
                 when {
                     invite.forChild != null -> "${names(invite.sender)} invites ${names(invite.forChild!!)} to ${invite.envelope.name}. Saying yes passes it to ${names(invite.forChild!!)}'s phone, and lists you as their guardian there."
@@ -155,7 +176,8 @@ private fun ChatsTab(graph: AppGraph, h: Household, open: (Screen) -> Unit) {
         }
         items(data.tiers, key = { "t" + it.child + it.seq }) { t ->
             Waiting(
-                "${names(t.signedBy)} would like ${if (t.child == h.me) "you" else names(t.child)} to move to ${t.tier.title}. " +
+                (if (t.signedBy == t.child) "${names(t.child)} would like to move to ${t.tier.title}. "
+                 else "${names(t.signedBy)} would like ${if (t.child == h.me) "you" else names(t.child)} to move to ${t.tier.title}. ") +
                     if (t.child == h.me) t.tier.helpForChild else t.tier.help,
                 yes = "Agree" to { scope.launch { h.agreeTier(t); graph.changed() } },
                 no = null,

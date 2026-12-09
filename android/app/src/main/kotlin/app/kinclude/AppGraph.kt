@@ -74,6 +74,9 @@ class AppGraph(private val context: Context) {
         if (sentAt > lastRead(roomId)) { prefs.edit().putLong("read.$roomId", sentAt).apply(); changed() }
     }
 
+    /** The pairing code on screen, if any: kept here so it survives the screen locking. */
+    @Volatile var pairingOffer: app.kinclude.core.PairingOffer? = null
+
     private var pool: RelayPool? = null
     val calls by lazy { WebRtcCalls(context) }
     private val roomCalls = HashMap<String, RoomCall>()
@@ -128,6 +131,7 @@ class AppGraph(private val context: Context) {
     }
 
     fun forget() {
+        pairingOffer?.cancel?.invoke(); pairingOffer = null
         roomCalls.values.forEach { c -> scope.launch { c.close() } }
         roomCalls.clear()
         _household.value?.close()
@@ -152,7 +156,7 @@ class AppGraph(private val context: Context) {
     }
 
     companion object {
-        val DEFAULT_RELAYS = listOf("wss://relay.damus.io", "wss://nos.lol")
+        val DEFAULT_RELAYS = listOf("wss://relay.primal.net", "wss://relay.snort.social", "wss://relay.damus.io")
         val DEFAULT_ICE = listOf("stun:stun.cloudflare.com:3478")
     }
 }

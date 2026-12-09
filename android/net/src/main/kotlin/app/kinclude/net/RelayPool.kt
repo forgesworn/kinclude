@@ -46,7 +46,11 @@ class RelayPool(
     private val client: OkHttpClient = OkHttpClient.Builder().pingInterval(30, TimeUnit.SECONDS).build(),
     private val publishTimeoutMs: Long = 10_000,
     private val eoseTimeoutMs: Long = 6_000,
+    /** Where connection trouble and refusals are reported; System.out reaches logcat on Android. */
+    private val log: (String) -> Unit = { println("KincludeRelay: $it") },
 ) : RelayTransport {
+    /** Log every subscription and event too, for chasing delivery problems on a phone. */
+    @Volatile var verbose = System.getProperty("kinclude.relay.verbose") == "true"
     init { require(urls.isNotEmpty()) { "at least one relay" } }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -87,6 +91,7 @@ class RelayPool(
         }
 
         override fun onOpen(webSocket: WebSocket, response: Response) {
+            log("$url open")
             up = true
             attempt.set(0)
             for (s in subs.values) if (s.open) webSocket.send(s.req())
@@ -96,8 +101,11 @@ class RelayPool(
             val msg = runCatching { Json.parseToJsonElement(text).jsonArray }.getOrNull() ?: return
             when (msg.getOrNull(0)?.jsonPrimitive?.content) {
                 "EVENT" -> {
+                    if (verbose) log("$url event for ${msg.getOrNull(1)}")
                     val sub = subs[msg.getOrNull(1)?.jsonPrimitive?.content ?: return] ?: return
-                    val event = runCatching { NostrEvent.fromJson(msg[2]) }.getOrNull() ?: return
+                    val event = runCatching { NostrEvent.fromJson(msg[2]) }.getOrNull()
+                        ?: return log("$url sent an event that does not parse or verify")
+                    if (sub.filters.none { it.matches(event) }) log("$url sent ${event.id.take(8)} outside the filter")
                     if (sub.open && sub.filters.any { it.matches(event) } && sub.seen.add(event.id)) sub.onEvent(event)
                 }
                 "EOSE" -> {
@@ -109,12 +117,20 @@ class RelayPool(
                     val id = msg.getOrNull(1)?.jsonPrimitive?.content ?: return
                     val ok = msg.getOrNull(2)?.jsonPrimitive?.content == "true"
                     if (ok) pendingOk[id]?.complete(true)
+                    else log("$url refused $id: ${msg.getOrNull(3)?.jsonPrimitive?.content}")
                 }
+                "NOTICE", "CLOSED" -> log("$url $text")
             }
         }
 
-        override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) = retry()
-        override fun onClosed(webSocket: WebSocket, code: Int, reason: String) = retry()
+        override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+            log("$url failed: $t ${response?.code ?: ""}")
+            retry()
+        }
+        override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+            log("$url closed $code $reason")
+            retry()
+        }
 
         private fun retry() {
             up = false
@@ -150,7 +166,8 @@ class RelayPool(
     override fun subscribe(filters: List<Filter>, onEvent: (NostrEvent) -> Unit, onEose: (() -> Unit)?): () -> Unit {
         val sub = Sub("k${nextSub.incrementAndGet()}", filters, onEvent, onEose)
         subs[sub.id] = sub
-        for (c in connections.values) if (c.up) c.socket?.send(sub.req())
+        val sentTo = connections.values.filter { it.up && it.socket?.send(sub.req()) == true }.map { it.url }
+        if (verbose) log("${sub.id} asked of $sentTo: ${sub.req().take(160)}")
         scope.launch { delay(eoseTimeoutMs); sub.reportEose() }
         return {
             sub.open = false

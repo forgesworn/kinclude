@@ -47,6 +47,7 @@ object HouseholdJson {
         s.authoritySk?.let { put("authoritySk", it) }
         put("epochs", buildJsonObject { s.epochs.toSortedMap().forEach { (n, v) -> put(n.toString(), v) } })
         if (s.issued.isNotEmpty()) put("issued", buildJsonObject { s.issued.forEach { (k, v) -> put(k, v) } })
+        if (s.hello.isNotEmpty()) put("hello", JsonArray(s.hello.map { it.toJson() }))
     }
 
     fun read(text: String): HouseholdData? = runCatching {
@@ -67,6 +68,7 @@ object HouseholdJson {
                     r.s("secret")!!, r.s("authority")!!, r.s("authoritySk"),
                     j["epochs"]?.jsonObject?.mapNotNull { (k, v) -> k.toIntOrNull()?.let { it to v.jsonPrimitive.content } }?.toMap() ?: emptyMap(),
                     j["issued"]?.jsonObject?.mapValues { it.value.jsonPrimitive.content } ?: emptyMap(),
+                    j["hello"]?.jsonArray?.map { NostrEvent.fromJson(it) } ?: emptyList(),
                 )
             },
             handled = arr("handled").mapNotNull { it.jsonPrimitive.contentOrNull },

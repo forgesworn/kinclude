@@ -14,8 +14,8 @@ android {
         applicationId = "app.kinclude"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 2
+        versionName = "0.1.1"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         // Each emulator test starts from a phone that has never run Kinclude.
         testInstrumentationRunnerArguments["clearPackageData"] = "true"

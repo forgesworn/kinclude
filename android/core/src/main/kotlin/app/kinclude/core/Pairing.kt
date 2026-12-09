@@ -87,6 +87,9 @@ data class PairedChild(val pk: String, val name: String?, val inbox: String, val
 
 class PairingOffer(val code: String, val paired: CompletableDeferred<PairedChild>, val cancel: () -> Unit)
 
+/** Where pairing reports what it ignored and why; System.out reaches logcat on Android. */
+@Volatile var pairingLog: (String) -> Unit = { println("KincludePairing: $it") }
+
 /** The guardian's side: make a code, wait for the child's phone, answer. */
 fun offerPairing(transport: RelayTransport, guardian: KincludeSigner, tier: Tier, now: () -> Long,
     guardianName: String? = null, childName: String? = null, scope: CoroutineScope = CoroutineScope(Dispatchers.Default)): PairingOffer {
@@ -97,18 +100,22 @@ fun offerPairing(transport: RelayTransport, guardian: KincludeSigner, tier: Tier
     var stop: () -> Unit = {}
     stop = transport.subscribe(listOf(Filter.of(PAIRING_KIND, d = pairingKeys(secret).second)), { event ->
         scope.launch {
-            val msg = open(secret, event) ?: return@launch
-            if (!msg.fromChild || msg.inbox == null || paired.isCompleted) return@launch
+            fun skip(why: String) = pairingLog("offer: ignored ${event.id.take(8)}: $why")
+            val msg = open(secret, event) ?: return@launch skip("could not open")
+            if (!msg.fromChild || msg.inbox == null || paired.isCompleted) return@launch skip("not a child's answer")
             val child = msg.pk
-            val up = msg.events.mapNotNull(::readLinkStatement).firstOrNull { it.type == LinkType.DEPENDANT_OF && it.signer == child && it.other == guardian.pubkey } ?: return@launch
-            val genesis = msg.events.mapNotNull(::readTier).firstOrNull { it.statement.child == child && it.statement.seq == 0 && it.signer == child } ?: return@launch
+            val up = msg.events.mapNotNull(::readLinkStatement).firstOrNull { it.type == LinkType.DEPENDANT_OF && it.signer == child && it.other == guardian.pubkey }
+                ?: return@launch skip("no dependant-of statement for this guardian")
+            val genesis = msg.events.mapNotNull(::readTier).firstOrNull { it.statement.child == child && it.statement.seq == 0 && it.signer == child }
+                ?: return@launch skip("no genesis tier signed by the child")
             val mine = mutableListOf(guardian.sign(guardianOfUnsigned(child, now())))
             val family = FamilyGraph().also { it.addAll(msg.events); it.addAll(mine); it.add(up.event) }
             val ledger = TierLedger(family).also { it.addAll(msg.events) }
             if (ledger.current(child) == null) {
-                if (genesis.statement.tier != tier || genesis.statement.prev != TIER_GENESIS) return@launch
+                if (genesis.statement.tier != tier || genesis.statement.prev != TIER_GENESIS) return@launch skip("genesis tier does not match the offer")
                 mine += guardian.sign(tierUnsigned(genesis.statement, now(), msg.name))
             }
+            pairingLog("offer: answering ${child.take(8)}")
             transport.publish(seal(secret, PairingMessage(false, guardian.pubkey, guardianName, null, mine), throwaway, now()))
             stop()
             paired.complete(PairedChild(child, msg.name, msg.inbox, msg.events + mine))
@@ -133,12 +140,14 @@ suspend fun acceptPairing(transport: RelayTransport, child: KincludeSigner, inbo
     val stop = transport.subscribe(listOf(Filter.of(PAIRING_KIND, d = pairingKeys(c.secret).second)), { e ->
         val msg = open(c.secret, e) ?: return@subscribe
         if (msg.fromChild || msg.pk != c.guardian) return@subscribe
+        pairingLog("accept: guardian answered")
         if (msg.events.mapNotNull(::readLinkStatement).none { it.type == LinkType.GUARDIAN_OF && it.signer == c.guardian && it.other == child.pubkey }) return@subscribe
         answer.complete(Paired(c.guardian, msg.name, events + msg.events))
     })
     try {
         kotlinx.coroutines.delay(20)
         transport.publish(seal(c.secret, PairingMessage(true, child.pubkey, childName, pubkeyOf(inboxSk), events), inboxSk, now()))
+        pairingLog("accept: answer published")
         return withTimeout(timeoutMs) { answer.await() }
     } finally { stop() }
 }

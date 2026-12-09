@@ -31,6 +31,14 @@ private val Light = lightColorScheme(
     surface = Brand.Paper, onSurface = Brand.Ink,
     surfaceVariant = Brand.PaperSoft, onSurfaceVariant = Color(0xFF4C463F),
     surfaceContainer = Brand.PaperSoft,
+    // Material's own defaults for these are purple: keep every container in the family's colours.
+    primaryContainer = Brand.Mine, onPrimaryContainer = Brand.Ink,
+    secondaryContainer = Brand.Mine, onSecondaryContainer = Brand.Ink,
+    tertiary = Brand.Leaf, onTertiary = Color.White,
+    tertiaryContainer = Brand.LeafSoft, onTertiaryContainer = Brand.Leaf,
+    surfaceContainerLowest = Brand.Paper, surfaceContainerLow = Brand.Paper,
+    surfaceContainerHigh = Brand.PaperSoft, surfaceContainerHighest = Brand.PaperSoft,
+    inversePrimary = Brand.Gold, surfaceTint = Brand.Amber,
     error = Brand.Warn, outline = Color(0xFFE5E1D6),
 )
 
@@ -41,6 +49,13 @@ private val Dark = darkColorScheme(
     surface = Brand.Room, onSurface = Brand.Paper,
     surfaceVariant = Brand.Card, onSurfaceVariant = Color(0xFFD8D1C4),
     surfaceContainer = Brand.Card,
+    primaryContainer = Brand.MineDark, onPrimaryContainer = Brand.Paper,
+    secondaryContainer = Brand.MineDark, onSecondaryContainer = Brand.Paper,
+    tertiary = Color(0xFF7CC0B2), onTertiary = Brand.Ink,
+    tertiaryContainer = Brand.MineDark, onTertiaryContainer = Brand.Paper,
+    surfaceContainerLowest = Brand.Room, surfaceContainerLow = Brand.Room,
+    surfaceContainerHigh = Brand.Card, surfaceContainerHighest = Brand.Card,
+    inversePrimary = Brand.Amber, surfaceTint = Brand.Gold,
     error = Color(0xFFF0A080), outline = Color(0xFF3A2E1F),
 )
 

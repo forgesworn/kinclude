@@ -13,6 +13,8 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -105,15 +107,24 @@ class Household private constructor(
         if (!data.child) subs += transport.subscribe(listOf(Filter.of(GIFT_WRAP_KIND, p = me)), { e -> scope.launch { onWrap(e, toIdentity = true) } })
         subs += transport.subscribe(listOf(Filter.of(GIFT_WRAP_KIND, p = inbox)), { e -> scope.launch { onWrap(e, toIdentity = false) } })
         for (s in data.rooms) openRoom(s)
+        // One of this guardian's own invitations for their child, caught by a restart before it was passed on.
+        for (i in data.invites.filter { it.forChild != null && it.sender == me }) scope.launch {
+            runCatching { acceptInvite(i.id) }.onFailure { pairingLog("passing on ${i.id.take(8)} failed: $it") }
+        }
     }
 
     fun close() { subs.forEach { it() }; rooms.values.forEach { it.close() }; scope.cancel() }
 
-    private fun update(f: (HouseholdData) -> HouseholdData) { data = f(data); changed() }
+    // Screens call in from the main thread while relays answer on the engine: one change at a time.
+    private val updating = Any()
+    private fun update(f: (HouseholdData) -> HouseholdData) { synchronized(updating) { data = f(data) }; changed() }
 
     private fun changed() { scope.launch { save() }; onChange?.invoke() }
 
-    suspend fun save() {
+    // Saves run one at a time, each writing what is current when it starts, so an older
+    // snapshot can never land after a newer one (a store may write on another thread).
+    private val saving = Mutex()
+    suspend fun save() = saving.withLock {
         val current = data
         val withEpochs = current.copy(rooms = current.rooms.map { s -> rooms[deriveRoom(s.secret.hexToBytes()).roomId]?.secrets() ?: s })
         store.save(withEpochs)
@@ -233,8 +244,14 @@ class Household private constructor(
                     if (!trusted(sender)) return
                     val env = runCatching { InvitationEnvelope.read(Json.parseToJsonElement(rumor.content).jsonObject) }.getOrNull() ?: return
                     if (env.role == Role.ADULT && env.invitee == me && !rooms.containsKey(env.room)) update { it.copy(invites = it.invites + PendingInvite(e.id, env, sender)) }
-                    else if (env.role == Role.CHILD && isMyChild(env.invitee) && me in env.guardians)
+                    else if (env.role == Role.CHILD && isMyChild(env.invitee) && me in env.guardians) {
                         update { it.copy(invites = it.invites + PendingInvite(e.id, env, sender, forChild = env.invitee)) }
+                        // This guardian's own room invited their own child: their approval is already
+                        // in the room, so pass it straight to the child's phone rather than ask twice.
+                        if (sender == me) scope.launch {
+                            runCatching { acceptInvite(e.id) }.onFailure { pairingLog("passing on ${e.id.take(8)} failed: $it") }
+                        }
+                    }
                 }
             }
         } else {
@@ -282,14 +299,15 @@ class Household private constructor(
     private suspend fun join(env: InvitationEnvelope, hello: List<NostrEvent>): KincludeRoom {
         val secret = requestPersistentAdmission(transport, RoomInvitation(env.bearer.hexToBytes(), env.authority, true))
         check(deriveRoom(secret).roomId == env.room) { "the invitation opened a different room" }
-        val secrets = RoomSecrets(secret.toHex(), env.authority)
+        val secrets = RoomSecrets(secret.toHex(), env.authority, hello = hello)
         update { it.copy(rooms = it.rooms + secrets) }
+        save() // the approvals in the hello must outlive this process: they are this phone's only way in
         return openRoom(secrets, hello)
     }
 
     private suspend fun openRoom(secrets: RoomSecrets, family: List<NostrEvent> = emptyList()): KincludeRoom {
         val room = KincludeRoom(RoomOptions(transport, identity, data.name, secrets, phoneSecret,
-            family.ifEmpty { if (data.child) statementsFor(me) else emptyList() }, now, onChange = { changed() }, onStatements = ::onRoomStatements))
+            family.ifEmpty { secrets.hello.ifEmpty { if (data.child) statementsFor(me) else emptyList() } }, now, onChange = { changed() }, onStatements = ::onRoomStatements))
         rooms[room.roomId] = room
         room.start()
         return room

@@ -32,9 +32,9 @@ import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -63,8 +63,12 @@ import kotlinx.coroutines.launch
 fun FamilyTab(graph: AppGraph, h: Household) {
     val views = fromGraph(graph) { h.views() } ?: emptyMap()
     val names = { pk: String -> nameOf(h, views.values, pk) }
+    // The household's data is not Compose state: read the tick so a pairing or a tier
+    // change shows at once, and hand the data down so the sections redraw with it.
+    val tick by graph.tick.collectAsStateWithLifecycle()
+    val data = remember(tick) { h.data }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-        if (h.data.child) ChildFamily(graph, h, names) else GuardianFamily(graph, h, names)
+        if (data.child) ChildFamily(graph, h, data, names) else GuardianFamily(graph, h, data, names)
         if (!h.data.child) People(graph, h)
         ThisPhone(graph, h)
     }
@@ -83,12 +87,13 @@ private fun Panel(content: @Composable () -> Unit) {
 }
 
 @Composable
-private fun GuardianFamily(graph: AppGraph, h: Household, names: (String) -> String) {
-    var pairing by remember { mutableStateOf(false) }
+private fun GuardianFamily(graph: AppGraph, h: Household, data: app.kinclude.core.HouseholdData, names: (String) -> String) {
+    // A code already shown stays open: locking the screen or leaving the tab must not drop it.
+    var pairing by remember { mutableStateOf(graph.pairingOffer != null) }
     Section("Children")
-    if (h.data.children.isEmpty()) Text("Pair with your child's phone, together, in person. Nobody can reach a child's phone any other way.",
+    if (data.children.isEmpty()) Text("Pair with your child's phone, together, in person. Nobody can reach a child's phone any other way.",
         color = MaterialTheme.colorScheme.onSurfaceVariant)
-    h.data.children.forEach { c ->
+    data.children.forEach { c ->
         Panel {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Avatar(c.name ?: names(c.pk), 40.dp)
@@ -99,20 +104,20 @@ private fun GuardianFamily(graph: AppGraph, h: Household, names: (String) -> Str
         }
     }
     Button({ pairing = true }, Modifier.fillMaxWidth()) { Text("Pair with a child's phone") }
-    if (h.data.children.isNotEmpty()) Text("Already paired with another parent? Pair again; the child keeps the oversight you agreed.",
+    if (data.children.isNotEmpty()) Text("Already paired with another parent? Pair again; the child keeps the oversight you agreed.",
         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     if (pairing) PairDialog(graph, h) { pairing = false }
 }
 
 @Composable
-private fun ChildFamily(graph: AppGraph, h: Household, names: (String) -> String) {
+private fun ChildFamily(graph: AppGraph, h: Household, data: app.kinclude.core.HouseholdData, names: (String) -> String) {
     val scope = rememberCoroutineScope()
     var code by remember { mutableStateOf("") }
     var error by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
     Section("Family")
-    if (h.data.guardians.isEmpty()) Text("Not paired with anyone yet.", color = MaterialTheme.colorScheme.onSurfaceVariant)
-    h.data.guardians.forEach { g ->
+    if (data.guardians.isEmpty()) Text("Not paired with anyone yet.", color = MaterialTheme.colorScheme.onSurfaceVariant)
+    data.guardians.forEach { g ->
         Row(verticalAlignment = Alignment.CenterVertically) {
             Avatar(g.name ?: names(g.pk), 40.dp)
             Column(Modifier.padding(start = 12.dp)) {
@@ -172,13 +177,19 @@ private fun TierMove(graph: AppGraph, h: Household, child: String, current: Tier
 private fun PairDialog(graph: AppGraph, h: Household, close: () -> Unit) {
     var name by remember { mutableStateOf("") }
     var tier by remember { mutableStateOf(Tier.FIRST_MESSAGES) }
-    var offer by remember { mutableStateOf<PairingOffer?>(null) }
+    // The offer lives in the graph, not here: it outlasts this dialog being rebuilt, and ends
+    // only when the child's phone answers or the parent cancels.
+    var offer by remember { mutableStateOf(graph.pairingOffer) }
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
-    DisposableEffect(offer) { onDispose { offer?.cancel?.invoke() } }
-    LaunchedEffect(offer) { offer?.paired?.await()?.let { graph.changed(); close() } }
+    val cancel = { graph.pairingOffer?.cancel?.invoke(); graph.pairingOffer = null; close() }
+    LaunchedEffect(offer) {
+        val o = offer ?: return@LaunchedEffect
+        runCatching { o.paired.await() }.onSuccess { if (graph.pairingOffer === o) graph.pairingOffer = null; graph.changed(); close() }
+    }
     AlertDialog(
-        onDismissRequest = close,
+        // Tapping outside must not throw away a code the child may be typing in.
+        onDismissRequest = { if (offer == null) close() },
         title = { Text(if (offer == null) "Pair with a child's phone" else "On the child's phone") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -210,9 +221,12 @@ private fun PairDialog(graph: AppGraph, h: Household, close: () -> Unit) {
             }
         },
         confirmButton = {
-            if (offer == null) TextButton({ offer = h.offerPairing(tier, name.trim().ifEmpty { null }) }) { Text("Show code") }
+            if (offer == null) TextButton({
+                graph.pairingOffer?.cancel?.invoke()
+                offer = h.offerPairing(tier, name.trim().ifEmpty { null }).also { graph.pairingOffer = it }
+            }) { Text("Show code") }
         },
-        dismissButton = { TextButton(close) { Text("Cancel") } },
+        dismissButton = { TextButton(cancel) { Text("Cancel") } },
     )
 }
 

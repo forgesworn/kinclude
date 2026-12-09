@@ -4,3 +4,7 @@ app/dist/
 test-results/
 playwright-report/
 .wrangler/
+
+# Family-test builds
+*.apk
+*.idsig
