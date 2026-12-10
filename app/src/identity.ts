@@ -137,6 +137,16 @@ export function parseIce(text: string): IceServer[] {
   return out
 }
 
+/** Edits the STUN lines only. In particular, a relay login stays together on its original line. */
+export function withStunServers(text: string, stun: string[]): string {
+  const other = text.split(/[\n,]/).map(line => line.trim()).filter(line => line && !/^stuns?:/i.test(line))
+  return [...stun, ...other].join('\n')
+}
+
+export function defaultStunServers(): string[] {
+  return parseIce(DEFAULT_ICE).map(server => server.urls).filter(url => url.startsWith('stun:'))
+}
+
 export function iceText(): string {
   return localStorage.getItem('kinclude.ice') ?? DEFAULT_ICE.split(',').join('\n')
 }

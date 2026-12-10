@@ -21,6 +21,14 @@ class BackupTest {
         assertEquals(mine, Backup.open(file, "correct horse battery staple".toCharArray()))
     }
 
+    @Test fun absentAndEmptyCallSettingsStayDistinct() {
+        for (servers in listOf(null, emptyList<String>())) {
+            val backup = mine.copy(callServers = servers)
+            val file = Backup.seal(backup, "pass phrase".toCharArray(), fast)
+            assertEquals(servers, Backup.open(file, "pass phrase".toCharArray()).callServers)
+        }
+    }
+
     @Test fun aSignerAppIdentityRoundTrips() {
         val signed = mine.copy(secretKey = null, signerPackage = "app.example.signer", pubkey = "b".repeat(64))
         assertEquals(signed, Backup.open(Backup.seal(signed, "pass phrase".toCharArray(), fast), "pass phrase".toCharArray()))

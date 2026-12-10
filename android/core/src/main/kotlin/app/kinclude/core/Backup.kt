@@ -31,7 +31,8 @@ data class BackupContents(
     val pubkey: String? = null,
     val household: String,
     val relays: List<String> = emptyList(),
-    val callServers: List<String> = emptyList(),
+    // A missing field in an older backup leaves this device's current setting in place.
+    val callServers: List<String>? = null,
 )
 
 /**
@@ -93,15 +94,15 @@ object Backup {
         c.pubkey?.let { put("pubkey", it) }
         put("household", c.household)
         put("relays", JsonArray(c.relays.map(::JsonPrimitive)))
-        put("callServers", JsonArray(c.callServers.map(::JsonPrimitive)))
+        c.callServers?.let { put("callServers", JsonArray(it.map(::JsonPrimitive))) }
     }.toString()
 
     private fun read(text: String): BackupContents? = runCatching {
         val o = Json.parseToJsonElement(text).jsonObject
         fun s(k: String) = o[k]?.jsonPrimitive?.contentOrNull
-        fun list(k: String) = o[k]?.jsonArray?.map { it.jsonPrimitive.content } ?: emptyList()
+        fun list(k: String) = o[k]?.jsonArray?.map { it.jsonPrimitive.content }
         val c = BackupContents(s("child") == "true", s("name")!!, s("secretKey"), s("signerPackage"), s("pubkey"), s("household")!!,
-            list("relays"), list("callServers"))
+            list("relays").orEmpty(), list("callServers"))
         require((c.secretKey != null) != (c.signerPackage != null && c.pubkey != null)) { "exactly one kind of identity" }
         require(HouseholdJson.read(c.household) != null) { "household reads" }
         c

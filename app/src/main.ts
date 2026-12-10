@@ -16,7 +16,7 @@ import {
   type StreamLike,
   type Tier,
 } from '../../src/index.js'
-import { connectMySignet, createLocalIdentity, forgetEverything, iceServers, iceText, localStore, relays, restoreIdentity, savedKind, setIceText, setRelays, type Kind } from './identity.js'
+import { connectMySignet, createLocalIdentity, defaultStunServers, forgetEverything, iceServers, iceText, localStore, relays, restoreIdentity, savedKind, setIceText, setRelays, withStunServers, type Kind } from './identity.js'
 
 const html = htm.bind(h)
 
@@ -447,9 +447,20 @@ function Me() {
 
 function IceSettings() {
   const [text, setText] = useState(iceText())
+  const defaults = defaultStunServers()
+  const discovery = defaults.length
+    ? `Default STUN on this build uses ${defaults.join(', ')}.`
+    : 'This build has no default STUN server.'
   return html`<div class="stack" style="margin-top:.5rem">
-    <p class="muted small">A STUN server lets two phones on different networks find each other; it sees each phone's address, not the call. A TURN server carries the call when nothing else gets through. One per line; add a username and password after a TURN address.</p>
-    <textarea rows="3" class="mono" value=${text} onInput=${(e: Event) => setText((e.target as HTMLTextAreaElement).value)} />
+    <p class="muted small">STUN helps calls connect directly. The server sees your public IP address, port and when you connect to it. It carries no call audio or video.</p>
+    <p class="muted small">${discovery} You can replace the STUN address with one you trust, or remove it. Some calls may then need a TURN server.</p>
+    <label for="call-servers">Server addresses</label>
+    <p class="muted small" id="call-servers-help">Enter one server per line. For a TURN server, add its username and password after the address.</p>
+    <textarea id="call-servers" aria-describedby="call-servers-help" rows="3" class="mono" value=${text} onInput=${(e: Event) => setText((e.target as HTMLTextAreaElement).value)} />
+    <div class="row">
+      <button onClick=${() => setText(withStunServers(text, []))}>Remove STUN</button>
+      ${defaults.length > 0 && html`<button onClick=${() => setText(withStunServers(text, defaults))}>Use default STUN</button>`}
+    </div>
     <button onClick=${() => { setIceText(text); location.reload() }}>Save and restart</button>
   </div>`
 }
