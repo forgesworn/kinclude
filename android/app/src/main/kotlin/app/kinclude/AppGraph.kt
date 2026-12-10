@@ -78,7 +78,12 @@ class AppGraph(private val context: Context) {
     @Volatile var pairingOffer: app.kinclude.core.PairingOffer? = null
 
     private var pool: RelayPool? = null
-    val calls by lazy { WebRtcCalls(context) }
+    val calls by lazy { WebRtcCalls(context).also { it.relayOnly = relayOnly } }
+
+    /** Calls only through a call server: see [WebRtcCalls.relayOnly]. */
+    var relayOnly: Boolean
+        get() = prefs.getBoolean("relayOnly", false)
+        set(value) { prefs.edit().putBoolean("relayOnly", value).apply(); calls.relayOnly = value }
     private val roomCalls = HashMap<String, RoomCall>()
 
     fun start() {

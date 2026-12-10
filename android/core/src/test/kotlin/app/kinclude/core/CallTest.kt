@@ -85,6 +85,22 @@ class CallTest {
         samCall.close(); dadCall.close(); h.close()
     }
 
+    @Test fun aConnectedPeerStaysWhenItsPresenceIsLateButGoesWhenItLeaves() = runBlocking {
+        val h = household(Tier.FIRST_MESSAGES)
+        val samCall = RoomCall(h.samRoom, FakeEnv("Sam"), heartbeatMs = 400)
+        val dadCall = RoomCall(h.dadRoom, FakeEnv("Dad"), heartbeatMs = 3_600_000)
+        samCall.join(withVideo = false); settle(h)
+        dadCall.join(withVideo = false); settle(h)
+        assertEquals(listOf("Dad"), connectedTo(samCall))
+        // Dad's presence stops arriving (a relay is rate-limiting) while the call itself is fine.
+        Clock.t += 2 * PRESENCE_STALE_SECONDS
+        delay(1_000) // at least two of Sam's heartbeats, each reconciling
+        assertEquals("a slow relay does not hang up a live call", listOf("Dad"), connectedTo(samCall))
+        dadCall.leave(); settle(h); delay(100)
+        assertTrue("saying goodbye still ends it", samCall.peers().isEmpty())
+        samCall.close(); dadCall.close(); h.close()
+    }
+
     @Test fun nearlyGrownGuardianCannotJoin() = runBlocking {
         val h = household(Tier.NEARLY_GROWN)
         val samCall = RoomCall(h.samRoom, FakeEnv("Sam"))

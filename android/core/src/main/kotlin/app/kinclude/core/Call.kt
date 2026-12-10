@@ -284,6 +284,20 @@ class RoomCall(
         c.transport.publish(encodePresence(Presence(call, on, c.me, c.device, c.credential, video && !cameraOff, c.now()), c.deviceSk, epoch.second))
     }
 
+    /**
+     * A peer whose media is still flowing stays, even when its presence is late:
+     * presence travels over public relays that rate-limit and drop, and hanging
+     * up on someone mid-sentence because a relay was slow is worse than waiting.
+     * It still goes the moment it says it has left, stops being able to read the
+     * room, moves to another call, or its connection fails.
+     */
+    private fun stillTalking(device: String): Boolean {
+        val c = ctx()
+        val p = present[device] ?: return false
+        return status == Status.ON && c.epoch != null && p.on && p.call == id && p.participant in c.readers &&
+            peers[device]?.pc?.state == "connected"
+    }
+
     private fun allowed(): Map<String, Presence> {
         val c = ctx()
         val call = id
@@ -293,7 +307,7 @@ class RoomCall(
 
     private fun reconcile() {
         val ok = allowed()
-        peers.keys.filter { it !in ok }.forEach { peers.remove(it)?.pc?.close() }
+        peers.keys.filter { it !in ok && !stillTalking(it) }.forEach { peers.remove(it)?.pc?.close() }
         if (status != Status.ON) return
         val me = ctx().device
         for ((device, p) in ok) {

@@ -21,6 +21,7 @@ import org.webrtc.DefaultVideoDecoderFactory
 import org.webrtc.DefaultVideoEncoderFactory
 import org.webrtc.EglBase
 import org.webrtc.IceCandidate
+import org.webrtc.IceCandidateErrorEvent
 import org.webrtc.MediaConstraints
 import org.webrtc.MediaStream
 import org.webrtc.PeerConnection
@@ -46,7 +47,13 @@ class RemoteMedia(val video: VideoTrack?)
  * KithMoot's `WebRtcEngine`: WebRTC's own echo canceller and noise
  * suppressor rather than the handset's.
  */
-class WebRtcCalls(private val context: Context) : CallEnvironment {
+/** "relay/udp" from an ICE candidate line, never its address. */
+internal fun typeOf(sdp: String): String {
+    val f = sdp.split(' ')
+    return "${f.getOrNull(f.indexOf("typ") + 1)}/${f.getOrNull(2)?.lowercase()}"
+}
+
+class WebRtcCalls(private val context: Context, private val log: (String) -> Unit = { println("KincludeCall: $it") }) : CallEnvironment {
     val eglBase: EglBase = EglBase.create()
 
     private val factory: PeerConnectionFactory by lazy {
@@ -61,6 +68,12 @@ class WebRtcCalls(private val context: Context) : CallEnvironment {
             .setVideoDecoderFactory(DefaultVideoDecoderFactory(eglBase.eglBaseContext))
             .createPeerConnectionFactory()
     }
+
+    /**
+     * Send every call through a call (TURN) server, never straight to the other phone.
+     * The person called then never learns this phone's internet address.
+     */
+    @Volatile var relayOnly = false
 
     /** The camera and microphone of the call in progress, for the self-view. */
     @Volatile var current: Local? = null
@@ -126,12 +139,21 @@ class WebRtcCalls(private val context: Context) : CallEnvironment {
                     s.username?.let { setUsername(it) }
                     s.credential?.let { setPassword(it) }
                 }.createIceServer()
-            }).apply { sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN },
+            }).apply {
+                sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
+                if (relayOnly) iceTransportsType = PeerConnection.IceTransportsType.RELAY
+            },
             object : PeerConnection.Observer {
                 override fun onSignalingChange(state: PeerConnection.SignalingState?) = Unit
-                override fun onIceConnectionChange(state: PeerConnection.IceConnectionState?) = Unit
+                override fun onIceConnectionChange(state: PeerConnection.IceConnectionState?) {
+                    log("ice ${state?.name?.lowercase()}")
+                    if (state == PeerConnection.IceConnectionState.CONNECTED || state == PeerConnection.IceConnectionState.COMPLETED) logRoute()
+                }
+                override fun onIceCandidateError(event: IceCandidateErrorEvent?) {
+                    event?.let { log("call server ${it.url} refused: ${it.errorCode} ${it.errorText}") }
+                }
                 override fun onIceConnectionReceivingChange(receiving: Boolean) = Unit
-                override fun onIceGatheringChange(state: PeerConnection.IceGatheringState?) = Unit
+                override fun onIceGatheringChange(state: PeerConnection.IceGatheringState?) { log("gathering ${state?.name?.lowercase()}") }
                 override fun onIceCandidatesRemoved(candidates: Array<out IceCandidate>?) = Unit
                 override fun onAddStream(stream: MediaStream?) = Unit
                 override fun onRemoveStream(stream: MediaStream?) = Unit
@@ -141,6 +163,7 @@ class WebRtcCalls(private val context: Context) : CallEnvironment {
                 override fun onConnectionChange(newState: PeerConnection.PeerConnectionState?) { onStateChange?.invoke() }
                 override fun onIceCandidate(candidate: IceCandidate?) {
                     val c = candidate ?: return
+                    log("gathered ${typeOf(c.sdp)}")
                     // The browser's RTCIceCandidateInit, so a phone and the web
                     // harness read each other's candidates.
                     onIceCandidate?.invoke(buildJsonObject {
@@ -153,6 +176,19 @@ class WebRtcCalls(private val context: Context) : CallEnvironment {
                 }
             },
         ))
+
+        /** Which way the call actually went: straight between the phones, or through a call server. */
+        fun logRoute() = pc.getStats { report ->
+            val stats = report.statsMap
+            val pair = stats.values.firstOrNull { it.type == "transport" }?.members?.get("selectedCandidatePairId")?.let { stats[it] }
+                ?: stats.values.firstOrNull { it.type == "candidate-pair" && it.members["nominated"] == true && it.members["state"] == "succeeded" }
+                ?: return@getStats log("route: no pair chosen yet")
+            fun side(id: Any?) = stats[id]?.members?.let { m ->
+                "${m["candidateType"]}/${m["protocol"]}" + (m["relayProtocol"]?.let { " via $it" } ?: "")
+            } ?: "?"
+            log("route: this phone ${side(pair.members["localCandidateId"])}, other phone ${side(pair.members["remoteCandidateId"])}" +
+                (if (relayOnly) " (relay only)" else ""))
+        }
 
         init {
             pc.addTrack(local.audio, listOf("kinclude"))
@@ -187,6 +223,7 @@ class WebRtcCalls(private val context: Context) : CallEnvironment {
 
         override suspend fun addIceCandidate(json: String) {
             val o = Json.parseToJsonElement(json).jsonObject
+            log("received ${typeOf(o.getValue("candidate").jsonPrimitive.content)}")
             pc.addIceCandidate(IceCandidate(o["sdpMid"]?.jsonPrimitive?.content, o["sdpMLineIndex"]?.jsonPrimitive?.int ?: 0, o.getValue("candidate").jsonPrimitive.content))
         }
 

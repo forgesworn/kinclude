@@ -29,6 +29,10 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
+import androidx.compose.material3.Switch
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -272,6 +276,9 @@ private fun People(graph: AppGraph, h: Household) {
     }
 }
 
+/** Server addresses and logins are typed exactly: a keyboard that "corrects" udp to UDP breaks them. */
+private val Addresses = KeyboardOptions(capitalization = KeyboardCapitalization.None, autoCorrectEnabled = false, keyboardType = KeyboardType.Uri)
+
 @Composable
 private fun ThisPhone(graph: AppGraph, h: Household) {
     val context = LocalContext.current
@@ -293,11 +300,20 @@ private fun ThisPhone(graph: AppGraph, h: Household) {
     }
     Panel {
         Text("Relays", fontWeight = FontWeight.SemiBold)
-        OutlinedTextField(relays, { relays = it }, Modifier.fillMaxWidth(), textStyle = MaterialTheme.typography.bodySmall)
+        OutlinedTextField(relays, { relays = it }, Modifier.fillMaxWidth(), textStyle = MaterialTheme.typography.bodySmall, keyboardOptions = Addresses)
         Text("Call servers", fontWeight = FontWeight.SemiBold)
         Text("A STUN server lets two phones on different networks find each other; it sees each phone's address, not the call. A TURN server carries a call when nothing else gets through: add a username and password after its address.",
             style = MaterialTheme.typography.bodySmall)
-        OutlinedTextField(ice, { ice = it }, Modifier.fillMaxWidth(), textStyle = MaterialTheme.typography.bodySmall)
+        OutlinedTextField(ice, { ice = it }, Modifier.fillMaxWidth(), textStyle = MaterialTheme.typography.bodySmall, keyboardOptions = Addresses)
+        var relayOnly by remember { mutableStateOf(graph.relayOnly) }
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(Modifier.weight(1f)) {
+                Text("Always relay calls")
+                Text("Calls go through your TURN server, so the person you call never sees this phone's internet address. Calls fail without a working TURN server.",
+                    style = MaterialTheme.typography.bodySmall)
+            }
+            Switch(relayOnly, { relayOnly = it; graph.relayOnly = it })
+        }
         OutlinedButton({
             graph.relays = relays.split(Regex("\\s+")).filter { it.startsWith("ws") }
             graph.iceServers = ice.split('\n').map { it.trim() }.filter { it.isNotEmpty() }
