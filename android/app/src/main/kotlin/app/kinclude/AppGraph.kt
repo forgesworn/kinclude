@@ -8,7 +8,6 @@ import app.kinclude.data.FileHouseholdStore
 import app.kinclude.data.IdentityStore
 import app.kinclude.net.RelayPool
 import app.kinclude.call.WebRtcCalls
-import app.kinclude.call.savedIceLines
 import app.kinclude.notify.KincludeService
 import app.kinclude.notify.Notifier
 import kotlinx.coroutines.Job
@@ -66,7 +65,7 @@ class AppGraph(private val context: Context) {
         set(value) { prefs.edit().putString("relays", value.joinToString("\n")).apply() }
 
     var iceServers: List<String>
-        get() = savedIceLines(prefs.getString("ice", null))
+        get() = prefs.getString("ice", null)?.split('\n')?.filter { it.isNotBlank() } ?: DEFAULT_ICE
         set(value) { prefs.edit().putString("ice", value.joinToString("\n")).apply() }
 
     /** The newest message this phone has shown in each room: what "unread" counts from. */
@@ -213,5 +212,6 @@ class AppGraph(private val context: Context) {
 
     companion object {
         val DEFAULT_RELAYS = listOf("wss://relay.primal.net", "wss://relay.snort.social", "wss://relay.damus.io")
+        val DEFAULT_ICE = listOf("stun:stun.cloudflare.com:3478")
     }
 }

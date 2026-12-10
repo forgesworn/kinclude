@@ -62,10 +62,6 @@ in the same plain words as the site, and nowhere else.
 - **The call screen** is full screen: the other people's video in a
   grid, your own in a corner, and mute, camera, speaker and hang-up along
   the bottom.
-- **Call servers.** Kinclude ships with no public STUN server. For calls across
-  networks, use a TURN server you choose in **Family › This phone › Call
-  servers**. Loading older settings removes the former Cloudflare STUN default
-  and keeps the configured TURN addresses.
 - **Implementation.** `RoomCall` in `android/core` keeps the rules; the
   app supplies WebRTC through `CallEnvironment`, using the maintained
   `io.github.webrtc-sdk:android` build KithMoot already pins.
