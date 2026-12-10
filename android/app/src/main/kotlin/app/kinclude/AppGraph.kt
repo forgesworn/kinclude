@@ -80,6 +80,9 @@ class AppGraph(private val context: Context) {
     private var pool: RelayPool? = null
     val calls by lazy { WebRtcCalls(context).also { it.relayOnly = relayOnly } }
 
+    /** Whether this phone has a TURN server to carry its calls: without one, it does not offer to start them. */
+    val canStartCalls: Boolean get() = iceServers.any { it.startsWith("turn:") || it.startsWith("turns:") }
+
     /** Calls only through a call server: see [WebRtcCalls.relayOnly]. */
     var relayOnly: Boolean
         get() = prefs.getBoolean("relayOnly", false)
@@ -102,9 +105,13 @@ class AppGraph(private val context: Context) {
         private set
 
     private suspend fun open(saved: IdentityStore.Saved) {
-        val p = RelayPool(relays).also { pool = it }
+        val signer = identities.signer(saved, context) { signerBridge }
+        // A family's own relay asks each phone to sign in as its person (NIP-42); public relays never ask.
+        val p = RelayPool(relays, auth = { relay, challenge ->
+            signer.signEvent(22242, System.currentTimeMillis() / 1000, listOf(listOf("relay", relay), listOf("challenge", challenge)), "")
+        }).also { pool = it }
         signedBy = saved.signerPackage ?: "key"
-        val h = Household.open(p, identities.signer(saved, context) { signerBridge }, store, saved.name, saved.child, onChange = { changed() })
+        val h = Household.open(p, signer, store, saved.name, saved.child, onChange = { changed() })
         h.start()
         _household.value = h
         KincludeService.start(context)
@@ -135,6 +142,48 @@ class AppGraph(private val context: Context) {
         open(identities.createWithSigner(name, packageName, signer.pubkey))
     }
 
+    /**
+     * This phone as a backup file, locked with [passphrase]: its identity, its
+     * household as just saved, and its relays and call servers.
+     */
+    suspend fun backup(passphrase: CharArray): String {
+        val h = _household.value ?: throw IllegalStateException("This phone is not set up.")
+        val saved = identities.load() ?: throw IllegalStateException("This phone has no identity to back up.")
+        h.save()
+        val data = store.load() ?: throw IllegalStateException("Nothing saved to back up.")
+        val file = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+            app.kinclude.core.Backup.seal(app.kinclude.core.BackupContents(saved.child, saved.name, saved.secretKey, saved.signerPackage,
+                saved.pubkey, app.kinclude.core.HouseholdJson.write(data), relays, iceServers), passphrase)
+        }
+        return file
+    }
+
+    /** Remembers that the backup just written covers everything this phone has now. */
+    fun backedUp() {
+        prefs.edit().putLong("backup.at", System.currentTimeMillis()).putInt("backup.rooms", _household.value?.data?.rooms?.size ?: 0).apply()
+        changed()
+    }
+
+    /** Whether this phone has something a backup does not yet hold: never backed up, or rooms since. */
+    fun needsBackup(): Boolean {
+        val rooms = _household.value?.data?.rooms?.size ?: return false
+        return prefs.getLong("backup.at", 0) == 0L || rooms > prefs.getInt("backup.rooms", 0)
+    }
+
+    /** Sets this phone up from a backup file. Throws [app.kinclude.core.Backup.WrongPassphrase] or [app.kinclude.core.Backup.NotABackup]. */
+    suspend fun restore(file: String, passphrase: CharArray) {
+        val c = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) { app.kinclude.core.Backup.open(file, passphrase) }
+        val saved = IdentityStore.Saved(c.child, c.name, c.secretKey, c.signerPackage, c.pubkey)
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            store.save(app.kinclude.core.HouseholdJson.read(c.household)!!)
+            identities.restore(saved)
+        }
+        if (c.relays.isNotEmpty()) relays = c.relays
+        if (c.callServers.isNotEmpty()) iceServers = c.callServers
+        open(identities.load()!!)
+        backedUp() // after opening, so the rooms it counts are the ones the backup brought back
+    }
+
     fun forget() {
         pairingOffer?.cancel?.invoke(); pairingOffer = null
         roomCalls.values.forEach { c -> scope.launch { c.close() } }
@@ -144,6 +193,7 @@ class AppGraph(private val context: Context) {
         pool?.close()
         identities.delete()
         store.delete()
+        prefs.edit().remove("backup.at").remove("backup.rooms").apply()
         _household.value = null
         changed()
     }

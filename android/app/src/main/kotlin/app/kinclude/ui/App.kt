@@ -125,6 +125,9 @@ private fun Setup(graph: AppGraph) {
         androidx.compose.material3.OutlinedButton({ graph.setUp(child, name) }, Modifier.fillMaxWidth().height(52.dp), enabled = name.isNotBlank()) {
             Text(if (!child && signers.isNotEmpty()) "Keep a key on this phone" else "Start")
         }
+        Spacer(Modifier.height(8.dp))
+        Text("Had Kinclude on another phone?", style = MaterialTheme.typography.titleMedium)
+        RestoreButton(graph)
     }
 }
 

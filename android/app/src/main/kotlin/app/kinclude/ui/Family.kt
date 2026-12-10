@@ -286,6 +286,7 @@ private fun ThisPhone(graph: AppGraph, h: Household) {
     var relays by remember { mutableStateOf(graph.relays.joinToString("\n")) }
     var ice by remember { mutableStateOf(graph.iceServers.joinToString("\n")) }
     var forget by remember { mutableStateOf(false) }
+    var backup by remember { mutableStateOf(false) }
     val npub = Npub.encode(h.me)
     Section("This phone")
     Panel {
@@ -299,10 +300,17 @@ private fun ThisPhone(graph: AppGraph, h: Household) {
         }
     }
     Panel {
+        Text("Backup", fontWeight = FontWeight.SemiBold)
+        Text(if (graph.needsBackup()) "Not backed up since your newest room. If this phone is lost or reset, what is not in a backup is gone."
+            else "Backed up. Make a new backup after you join or make a room.", style = MaterialTheme.typography.bodySmall)
+        OutlinedButton({ backup = true }) { Text("Back up this phone") }
+    }
+    if (backup) BackupDialog(graph) { backup = false }
+    Panel {
         Text("Relays", fontWeight = FontWeight.SemiBold)
         OutlinedTextField(relays, { relays = it }, Modifier.fillMaxWidth(), textStyle = MaterialTheme.typography.bodySmall, keyboardOptions = Addresses)
         Text("Call servers", fontWeight = FontWeight.SemiBold)
-        Text("A STUN server lets two phones on different networks find each other; it sees each phone's address, not the call. A TURN server carries a call when nothing else gets through: add a username and password after its address.",
+        Text("Starting calls needs a TURN server, your own or one a friend shares: without one, too many calls never connect. Put each server on its own line, with its username and password after the address. Without one you can still join calls others start.",
             style = MaterialTheme.typography.bodySmall)
         OutlinedTextField(ice, { ice = it }, Modifier.fillMaxWidth(), textStyle = MaterialTheme.typography.bodySmall, keyboardOptions = Addresses)
         var relayOnly by remember { mutableStateOf(graph.relayOnly) }
@@ -323,7 +331,7 @@ private fun ThisPhone(graph: AppGraph, h: Household) {
     if (forget) AlertDialog(
         onDismissRequest = { forget = false },
         title = { Text("Forget this phone?") },
-        text = { Text("Your rooms and key kept on this phone are deleted. Nobody can bring them back.") },
+        text = { Text("Your rooms and key are deleted from this phone. Only a backup can bring them back.") },
         confirmButton = { TextButton({ forget = false; graph.forget() }) { Text("Forget") } },
         dismissButton = { TextButton({ forget = false }) { Text("Cancel") } },
     )

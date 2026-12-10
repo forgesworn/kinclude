@@ -153,6 +153,16 @@ private fun ChatsTab(graph: AppGraph, h: Household, open: (Screen) -> Unit) {
                 no = null,
             )
         }
+        // The key and rooms live only on this phone: say so until a backup holds them.
+        if (graph.needsBackup()) item(key = "backup") {
+            var open by remember { mutableStateOf(false) }
+            Waiting(
+                "Back up this phone. Your key and rooms are kept only here: if it is lost or reset without a backup, they are gone.",
+                yes = "Back up" to { open = true },
+                no = null,
+            )
+            if (open) BackupDialog(graph) { open = false }
+        }
         // Like Signal's message requests: what is waiting on you comes first. (An invitation this
         // phone's own room sent for its own child is passed on by itself, so it is not shown.)
         items(h.data.invites.filter { !(it.forChild != null && it.sender == h.me) }, key = { "i" + it.id }) { invite ->

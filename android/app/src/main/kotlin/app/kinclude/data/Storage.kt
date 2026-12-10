@@ -104,6 +104,13 @@ class IdentityStore(context: Context) {
         return saved
     }
 
+    /** Puts an identity from a backup in place. */
+    fun restore(saved: Saved) {
+        val lines = if (saved.secretKey != null) listOf(if (saved.child) "child" else "adult", clean(saved.name), saved.secretKey)
+            else listOf("adult", clean(saved.name), "nip55", saved.signerPackage!!, saved.pubkey!!)
+        sealed.write(lines.joinToString("\n"))
+    }
+
     fun signer(saved: Saved, context: Context, bridge: () -> SignerBridge?): KincludeSigner = when {
         saved.secretKey != null -> LocalSigner(saved.secretKey.hexToBytes(), dependant = saved.child)
         else -> Nip55Signer(saved.pubkey!!, saved.signerPackage!!, context, bridge)

@@ -121,8 +121,12 @@ fun ChatScreen(graph: AppGraph, roomId: String, back: () -> Unit, call: () -> Un
                 },
                 actions = {
                     if (v.reading) {
-                        IconButton({ startCall(true) }) { Icon(Icons.Filled.Videocam, "Video call") }
-                        IconButton({ startCall(false) }) { Icon(Icons.Filled.Call, "Voice call") }
+                        // Calls start only from a phone with its own call (TURN) server: without one too many
+                        // never connect. Anyone can still join a call someone else started.
+                        if (graph.canStartCalls) {
+                            IconButton({ startCall(true) }) { Icon(Icons.Filled.Videocam, "Video call") }
+                            IconButton({ startCall(false) }) { Icon(Icons.Filled.Call, "Voice call") }
+                        }
                     }
                 },
             )

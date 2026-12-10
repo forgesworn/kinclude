@@ -116,6 +116,11 @@ Kinclude's screens are its own.
   Each step is saved as a screenshot in the `emulator-screens-and-report`
   artifact.
 - **On real phones (9 December 2026),** a Pixel 8 running GrapheneOS and a OnePlus 8T: pairing, a family room, messages both ways, a background notification, a voice call and a tier move by agreement. Family-test APKs are built and signed with `android/scripts/build-family-test.sh`.
+- **Ready for family use (0.2.0):**
+  - an encrypted backup and restore of each phone (key, rooms and settings, locked with PBKDF2-SHA256 and AES-256-GCM);
+  - NIP-42 sign-in, so a family can run its own private relay;
+  - calls start only from a phone with a TURN server of its own, while anyone can join;
+  - a call no longer hangs up on someone whose presence is late but whose media is still flowing.
 - **Next:**
   - a child's phone signing through the guardian's My Signet (NIP-46);
   - Android telecom (`ConnectionService`) for calls;

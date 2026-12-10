@@ -40,6 +40,9 @@ import java.util.concurrent.atomic.AtomicLong
  *   [eoseTimeoutMs].
  * - **Reconnection** is automatic, with back-off; subscriptions are asked
  *   again on reconnect.
+ * - **Sign-in (NIP-42):** when a relay sends a challenge and [auth] is given,
+ *   the pool signs in, then asks again for whatever the relay refused with
+ *   "auth-required:". A private family relay needs this; public relays never ask.
  */
 class RelayPool(
     private val urls: List<String>,
@@ -48,6 +51,8 @@ class RelayPool(
     private val eoseTimeoutMs: Long = 6_000,
     /** Where connection trouble and refusals are reported; System.out reaches logcat on Android. */
     private val log: (String) -> Unit = { println("KincludeRelay: $it") },
+    /** Signs a NIP-42 sign-in (kind 22242) for a relay's challenge; null never signs in. */
+    private val auth: (suspend (relay: String, challenge: String) -> NostrEvent)? = null,
 ) : RelayTransport {
     /** Log every subscription and event too, for chasing delivery problems on a phone. */
     @Volatile var verbose = System.getProperty("kinclude.relay.verbose") == "true"
@@ -78,12 +83,40 @@ class RelayPool(
 
     private val subs = ConcurrentHashMap<String, Sub>()
     private val pendingOk = ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
+    /** The frames of events still waiting for an OK, so one refused for want of sign-in can be sent again. */
+    private val pendingFrames = ConcurrentHashMap<String, String>()
 
     private inner class Connection(val url: String) : WebSocketListener() {
         @Volatile var socket: WebSocket? = null
         @Volatile var up = false
         private val attempt = AtomicLong()
         @Volatile var closed = false
+        /** Whether the relay asked this connection to sign in, and whether it has. */
+        @Volatile private var challenged = false
+        @Volatile private var authed = false
+        /** The sign-in this connection sent, waiting for the relay's OK. */
+        @Volatile private var authId: String? = null
+        /** Events this relay refused until it is signed in: sent again once it is. */
+        private val heldForAuth = ConcurrentHashMap<String, String>()
+
+        fun hold(id: String, frame: String) { heldForAuth[id] = frame }
+
+        private fun signIn(webSocket: WebSocket, challenge: String) {
+            val sign = auth ?: return log("$url asked to sign in; this phone has no way to")
+            scope.launch {
+                val event = runCatching { sign(url, challenge) }.getOrElse { return@launch log("$url sign-in not signed: $it") }
+                authId = event.id
+                webSocket.send(JsonArray(listOf(JsonPrimitive("AUTH"), event.toJson())).toString())
+            }
+        }
+
+        private fun signedIn(webSocket: WebSocket) {
+            authed = true
+            log("$url signed in")
+            for (s in subs.values) if (s.open) webSocket.send(s.req())
+            heldForAuth.values.forEach { webSocket.send(it) }
+            heldForAuth.clear()
+        }
 
         fun connect() {
             if (closed) return
@@ -92,6 +125,7 @@ class RelayPool(
 
         override fun onOpen(webSocket: WebSocket, response: Response) {
             log("$url open")
+            authId = null; challenged = false; authed = false
             up = true
             attempt.set(0)
             for (s in subs.values) if (s.open) webSocket.send(s.req())
@@ -116,9 +150,19 @@ class RelayPool(
                 "OK" -> {
                     val id = msg.getOrNull(1)?.jsonPrimitive?.content ?: return
                     val ok = msg.getOrNull(2)?.jsonPrimitive?.content == "true"
-                    if (ok) pendingOk[id]?.complete(true)
-                    else log("$url refused $id: ${msg.getOrNull(3)?.jsonPrimitive?.content}")
+                    val why = msg.getOrNull(3)?.jsonPrimitive?.content ?: ""
+                    when {
+                        id == authId -> { authId = null; if (ok) signedIn(webSocket) else log("$url refused the sign-in: $why") }
+                        ok -> pendingOk[id]?.complete(true)
+                        else -> {
+                            log("$url refused $id: $why")
+                            // A private relay judges an event sent before sign-in on its author alone, whatever
+                            // reason it gives: anything it refused then is tried again once signed in.
+                            if (auth != null && !authed && (challenged || why.startsWith("auth-required:"))) pendingFrames[id]?.let { hold(id, it) }
+                        }
+                    }
                 }
+                "AUTH" -> { challenged = true; signIn(webSocket, msg.getOrNull(1)?.jsonPrimitive?.content ?: return) }
                 "NOTICE", "CLOSED" -> log("$url $text")
             }
         }
@@ -150,6 +194,7 @@ class RelayPool(
     override suspend fun publish(event: NostrEvent) {
         val ack = pendingOk.getOrPut(event.id) { CompletableDeferred() }
         val frame = JsonArray(listOf(JsonPrimitive("EVENT"), event.toJson())).toString()
+        pendingFrames[event.id] = frame
         try {
             val accepted = withTimeoutOrNull(publishTimeoutMs) {
                 // A relay still connecting is waited for, briefly, rather than skipped.
@@ -160,6 +205,7 @@ class RelayPool(
             if (accepted != true) throw RelayRefused("No relay accepted the event.")
         } finally {
             pendingOk.remove(event.id)
+            pendingFrames.remove(event.id)
         }
     }
 
