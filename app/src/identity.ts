@@ -125,7 +125,7 @@ export function setRelays(list: string[]): void {
  */
 export interface IceServer { urls: string; username?: string; credential?: string }
 
-const DEFAULT_ICE = (import.meta.env.KINCLUDE_ICE as string | undefined) ?? 'stun:stun.cloudflare.com:3478'
+const DEFAULT_ICE = (import.meta.env.KINCLUDE_ICE as string | undefined) ?? ''
 
 export function parseIce(text: string): IceServer[] {
   const out: IceServer[] = []
@@ -138,7 +138,10 @@ export function parseIce(text: string): IceServer[] {
 }
 
 export function iceText(): string {
-  return localStorage.getItem('kinclude.ice') ?? DEFAULT_ICE.split(',').join('\n')
+  const saved = localStorage.getItem('kinclude.ice')
+  if (saved === null) return DEFAULT_ICE.split(',').join('\n')
+  // The former default could be saved alongside a chosen relay.
+  return saved.split(/[\n,]/).filter(line => line.trim().toLowerCase() !== 'stun:stun.cloudflare.com:3478').join('\n')
 }
 
 export function iceServers(): IceServer[] {

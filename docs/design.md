@@ -491,9 +491,9 @@ New questions the build raised:
 - **Large calls.** A call is a mesh, one connection per pair: fine for a
   family's handful, heavy past six or so. KithMoot's forwarder is the route
   beyond that.
-- **A TURN server.** The app defaults to a public STUN server only. Two phones
-  that cannot reach each other directly (some mobile networks) need a TURN
-  server, which somebody has to run.
+- **A TURN service.** The app ships with no public STUN or TURN default. Two
+  phones that cannot reach each other directly can use a TURN server
+  configured on their devices.
 - **My Signet contacts.** The adult's "people you know" list is kept on
   the phone by hand; the signet-contacts grant (kin and kith from My
   Signet) is the intended source and is not connected.
