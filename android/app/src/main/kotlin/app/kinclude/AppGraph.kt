@@ -2,11 +2,15 @@ package app.kinclude
 
 import android.content.Context
 import app.kinclude.core.Household
+import app.kinclude.core.IceServer
 import app.kinclude.core.KincludeRoom
 import app.kinclude.core.RoomCall
 import app.kinclude.data.FileHouseholdStore
 import app.kinclude.data.IdentityStore
+import app.kinclude.data.SealedFile
 import app.kinclude.net.RelayPool
+import app.kinclude.net.TurnIssuer
+import app.kinclude.net.TurnIssuerClient
 import app.kinclude.call.WebRtcCalls
 import app.kinclude.notify.KincludeService
 import app.kinclude.notify.Notifier
@@ -19,6 +23,10 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+
+internal class CallRelayUnavailable : IllegalStateException()
 
 /**
  * Everything the app holds for its whole life: who this phone is, its
@@ -29,6 +37,9 @@ class AppGraph(private val context: Context) {
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val identities = IdentityStore(context)
     private val store = FileHouseholdStore(context)
+    private val issuerStore = SealedFile(File(context.filesDir, "call-issuer.sealed"))
+    @Volatile var callIssuer: TurnIssuer? = null
+        private set
     private val prefs = context.getSharedPreferences("kinclude", Context.MODE_PRIVATE)
 
     private val _tick = MutableStateFlow(0L)
@@ -80,9 +91,6 @@ class AppGraph(private val context: Context) {
     private var pool: RelayPool? = null
     val calls by lazy { WebRtcCalls(context).also { it.relayOnly = relayOnly } }
 
-    /** Whether this phone has a TURN server to carry its calls: without one, it does not offer to start them. */
-    val canStartCalls: Boolean get() = iceServers.any { it.startsWith("turn:") || it.startsWith("turns:") }
-
     /** Calls only through a call server: see [WebRtcCalls.relayOnly]. */
     var relayOnly: Boolean
         get() = prefs.getBoolean("relayOnly", false)
@@ -91,6 +99,14 @@ class AppGraph(private val context: Context) {
 
     fun start() {
         scope.launch {
+            callIssuer = withContext(Dispatchers.IO) {
+                runCatching {
+                    issuerStore.read()?.let { saved ->
+                        val (address, code) = saved.split('\n', limit = 2)
+                        TurnIssuer.parse(address, code)
+                    }
+                }.getOrNull()
+            }
             val saved = identities.load()
             if (saved != null) open(saved)
             _starting.value = false
@@ -193,14 +209,38 @@ class AppGraph(private val context: Context) {
         pool?.close()
         identities.delete()
         store.delete()
+        issuerStore.delete()
+        callIssuer = null
         prefs.edit().remove("backup.at").remove("backup.rooms").apply()
         _household.value = null
         changed()
     }
 
     fun callFor(room: KincludeRoom): RoomCall = roomCalls.getOrPut(room.roomId) {
-        RoomCall(room, calls, iceServers.map { WebRtcCalls.ice(it) }, onChange = { changed() }).also { it.watch() }
+        RoomCall(room, calls, onChange = { changed() }, prepareIceServers = ::resolveCallIce).also { it.watch() }
     }
+
+    suspend fun saveCallIssuer(address: String, code: String) {
+        val issuer = TurnIssuer.parse(address, code)
+        withContext(Dispatchers.IO) {
+            if (issuer == null) issuerStore.delete()
+            else issuerStore.write("${issuer.endpoint}\n${issuer.accessCode}")
+        }
+        callIssuer = issuer
+    }
+
+    private suspend fun resolveCallIce(): List<IceServer> {
+        val configured = iceServers.map { WebRtcCalls.ice(it) }
+        val issuer = callIssuer?.takeUnless { configured.any { server -> server.hasTurnLogin() } }
+        val all = if (issuer == null) configured else
+            configured.filterNot { it.isTurn() } + TurnIssuerClient.fetch(issuer).orEmpty()
+        if (!relayOnly) return all
+        return all.filter { it.hasTurnLogin() }
+            .ifEmpty { throw CallRelayUnavailable() }
+    }
+
+    private fun IceServer.isTurn(): Boolean = urls.startsWith("turn:", true) || urls.startsWith("turns:", true)
+    private fun IceServer.hasTurnLogin(): Boolean = isTurn() && !username.isNullOrBlank() && !credential.isNullOrEmpty()
 
     fun activeCall(): Pair<KincludeRoom, RoomCall>? {
         val h = _household.value ?: return null

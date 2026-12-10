@@ -119,12 +119,27 @@ Kinclude's screens are its own.
 - **Ready for family use (0.2.0):**
   - an encrypted backup and restore of each phone (key, rooms and settings, locked with PBKDF2-SHA256 and AES-256-GCM);
   - NIP-42 sign-in, so a family can run its own private relay;
-  - calls start only from a phone with a TURN server of its own, while anyone can join;
   - a call no longer hangs up on someone whose presence is late but whose media is still flowing.
 - **Next:**
   - a child's phone signing through the guardian's My Signet (NIP-46);
   - Android telecom (`ConnectionService`) for calls;
   - an emulator test of a call between two phones.
+
+### Shared call relay
+
+Under **Family › This phone › Call servers**, a phone can use a TURN relay
+with either a static login or an HTTPS login service. For the latter, enter
+the operator's HTTPS address and access code. Kinclude asks the service for a
+temporary login when the phone starts or joins a call. A static TURN login
+takes precedence. The phone keeps the access code in encrypted device storage
+and asks for a new login during a long call. Enter the access code again when
+setting up another phone or restoring a backup there.
+
+Ordinary calls can start and try a direct connection, including when the
+login service cannot be reached. With **Always relay calls** enabled, a
+working relay login is required. The service can also issue logins to
+KithMoot using the same response format.
+See [KithMoot's TURN issuer contract](https://github.com/forgesworn/kithmoot/blob/main/deploy/turn-credentials.md).
 
 ## Order of work, as first planned
 

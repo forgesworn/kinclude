@@ -42,6 +42,8 @@ const val SIGNAL_EXPIRY_SECONDS = 60L
 const val SIGNAL_STALE_SECONDS = 20L
 const val PRESENCE_KIND = 20481
 const val PRESENCE_STALE_SECONDS = 30L
+private const val TURN_RENEW_MS = 40 * 60 * 1000L
+private const val TURN_RETRY_MS = 60 * 1000L
 private const val PRESENCE_TAG_INFO = "kinclude/v1/call-presence-tag"
 private const val PRESENCE_KEY_INFO = "kinclude/v1/call-presence-key"
 private val CALL_ID = Regex("^[0-9a-f]{32}$")
@@ -118,7 +120,14 @@ fun decodePresence(e: NostrEvent, roomId: String, epochKey: ByteArray, now: Long
 
 // ---------------------------------------------------------------- the call
 
-data class IceServer(val urls: String, val username: String? = null, val credential: String? = null)
+data class IceServer(
+    val urls: String,
+    val username: String? = null,
+    val credential: String? = null,
+    val expiresAtNanos: Long? = null,
+) {
+    override fun toString() = "IceServer(redacted)"
+}
 
 /** One peer connection, as the call needs it. The app wraps WebRTC's
  *  callback API in these suspend functions. */
@@ -172,6 +181,7 @@ class RoomCall(
     iceServers: List<IceServer> = emptyList(),
     private val heartbeatMs: Long = 10_000,
     private val onChange: (() -> Unit)? = null,
+    private val prepareIceServers: (suspend () -> List<IceServer>)? = null,
 ) {
     enum class Status { IDLE, JOINING, ON }
 
@@ -183,6 +193,8 @@ class RoomCall(
     @Volatile var ended: String? = null
     private var local: LocalMedia? = null
     @Volatile private var iceServers: List<IceServer> = iceServers
+    private var activeIceServers = iceServers
+    private var joinAttempt = 0L
 
     private val engine = Dispatchers.Default.limitedParallelism(1)
     private val scope = CoroutineScope(SupervisorJob() + engine)
@@ -198,6 +210,7 @@ class RoomCall(
     private var unwatchSignals: (() -> Unit)? = null
     private var unwatchRoom: (() -> Unit)? = null
     private var heartbeat: Job? = null
+    private var iceRenewal: Job? = null
 
     private fun ctx() = room.callContext()
     private fun changed() { onChange?.invoke() }
@@ -258,21 +271,45 @@ class RoomCall(
         if (unwatchRoom == null) unwatchRoom = room.subscribe { scope.launch { onRoomChange() } }
         watchPresence()
         status = Status.JOINING; ended = null; changed()
+        val attempt = ++joinAttempt
         try {
-            local = env.startLocal(withVideo)
+            val prepared = prepareIceServers?.invoke() ?: iceServers
+            if (attempt != joinAttempt) return@withContext
+            val media = env.startLocal(withVideo)
+            if (attempt != joinAttempt) { media.stop(); return@withContext }
+            activeIceServers = prepared
+            local = media
             video = withVideo
             val c = ctx()
             val live = present.values.filter { it.on && c.now() - it.at <= PRESENCE_STALE_SECONDS && it.participant in c.readers }.map { it.call }.minOrNull()
             id = live ?: room.view().call?.id ?: Entropy.bytes(16).toHex()
             room.postCall(id!!, join = true, video = withVideo)
         } catch (t: Throwable) {
-            local?.stop(); local = null; status = Status.IDLE; id = null; changed(); throw t
+            if (attempt == joinAttempt) {
+                local?.stop(); local = null; activeIceServers = emptyList()
+                status = Status.IDLE; id = null; changed()
+            }
+            throw t
         }
+        if (attempt != joinAttempt) return@withContext
         status = Status.ON
         val c = ctx()
         unwatchSignals = c.transport.subscribe(listOf(Filter.of(SIGNAL_WRAP_KIND, p = c.device)), { e -> scope.launch { onSignal(e) } })
         announce()
         heartbeat = scope.launch { while (isActive) { delay(heartbeatMs); announce(); reconcile(); changed() } }
+        if (activeIceServers.any { it.expiresAtNanos != null } && prepareIceServers != null) {
+            iceRenewal = scope.launch {
+                var wait = TURN_RENEW_MS
+                while (isActive) {
+                    delay(wait)
+                    val fresh = runCatching { prepareIceServers.invoke() }.getOrNull()
+                    if (isActive && fresh?.any { it.expiresAtNanos != null } == true) {
+                        activeIceServers = fresh
+                        wait = TURN_RENEW_MS
+                    } else wait = TURN_RETRY_MS
+                }
+            }
+        }
         reconcile()
         changed()
     }
@@ -331,7 +368,9 @@ class RoomCall(
     }
 
     private fun makePeer(device: String, participant: String): Peer {
-        val pc = env.createPeerConnection(iceServers, local!!)
+        val now = System.nanoTime()
+        val live = activeIceServers.filter { server -> server.expiresAtNanos?.let { it - now > 0 } ?: true }
+        val pc = env.createPeerConnection(live, local!!)
         val peer = Peer(device, participant, pc)
         pc.onIceCandidate = { json -> scope.launch { send(device, "ice", candidate = json) } }
         pc.onRemoteMedia = { m -> peer.media = m; changed() }
@@ -347,6 +386,7 @@ class RoomCall(
      */
     suspend fun updateIceServers(servers: List<IceServer>) = withContext(engine) {
         iceServers = servers
+        activeIceServers = servers
         for (peer in peers.values.toList()) {
             peer.pc.setIceServers(servers)
             if (peer.pc.hasRemote) runCatching { restart(peer) }
@@ -436,12 +476,15 @@ class RoomCall(
 
     private suspend fun leaveNow(reason: String?) {
         if (status == Status.IDLE) return
+        ++joinAttempt
         val call = id
         heartbeat?.cancel(); heartbeat = null
+        iceRenewal?.cancel(); iceRenewal = null
         unwatchSignals?.invoke(); unwatchSignals = null
         peers.values.forEach { it.pc.close() }
         peers.clear(); pendingOffers.clear()
         local?.stop(); local = null
+        activeIceServers = emptyList()
         val wasOn = status == Status.ON
         status = Status.IDLE
         ended = reason

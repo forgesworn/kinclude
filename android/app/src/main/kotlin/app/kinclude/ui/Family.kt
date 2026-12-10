@@ -25,6 +25,7 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -32,6 +33,7 @@ import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Switch
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -61,6 +63,7 @@ import app.kinclude.core.PairingOffer
 import app.kinclude.core.Tier
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.qrcode.QRCodeWriter
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
 @Composable
@@ -283,8 +286,13 @@ private val Addresses = KeyboardOptions(capitalization = KeyboardCapitalization.
 private fun ThisPhone(graph: AppGraph, h: Household) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
+    val scope = rememberCoroutineScope()
     var relays by remember { mutableStateOf(graph.relays.joinToString("\n")) }
     var ice by remember { mutableStateOf(graph.iceServers.joinToString("\n")) }
+    var issuerAddress by remember { mutableStateOf(graph.callIssuer?.endpoint?.toString().orEmpty()) }
+    var issuerCode by remember { mutableStateOf(graph.callIssuer?.accessCode.orEmpty()) }
+    var issuerStatus by remember { mutableStateOf("") }
+    var savingIssuer by remember { mutableStateOf(false) }
     var forget by remember { mutableStateOf(false) }
     var backup by remember { mutableStateOf(false) }
     val npub = Npub.encode(h.me)
@@ -310,7 +318,7 @@ private fun ThisPhone(graph: AppGraph, h: Household) {
         Text("Relays", fontWeight = FontWeight.SemiBold)
         OutlinedTextField(relays, { relays = it }, Modifier.fillMaxWidth(), textStyle = MaterialTheme.typography.bodySmall, keyboardOptions = Addresses)
         Text("Call servers", fontWeight = FontWeight.SemiBold)
-        Text("Starting calls needs a TURN server, your own or one a friend shares: without one, too many calls never connect. Put each server on its own line, with its username and password after the address. Without one you can still join calls others start.",
+        Text("Calls try a direct connection. A TURN server helps when that fails. Put each server on its own line, with the username and password after the address.",
             style = MaterialTheme.typography.bodySmall)
         OutlinedTextField(ice, { ice = it }, Modifier.fillMaxWidth(), textStyle = MaterialTheme.typography.bodySmall, keyboardOptions = Addresses)
         var relayOnly by remember { mutableStateOf(graph.relayOnly) }
@@ -326,6 +334,33 @@ private fun ThisPhone(graph: AppGraph, h: Household) {
             graph.relays = relays.split(Regex("\\s+")).filter { it.startsWith("ws") }
             graph.iceServers = ice.split('\n').map { it.trim() }.filter { it.isNotEmpty() }
         }) { Text("Save (applies next time Kinclude starts)") }
+        HorizontalDivider()
+        Text("Temporary relay logins", fontWeight = FontWeight.SemiBold)
+        Text("Use the HTTPS address and access code from your call relay operator. A saved TURN username and password takes precedence. Clear both fields and save to remove the login service.",
+            style = MaterialTheme.typography.bodySmall)
+        OutlinedTextField(issuerAddress, { issuerAddress = it }, Modifier.fillMaxWidth(), label = { Text("Login service address") },
+            keyboardOptions = Addresses, singleLine = true, enabled = !savingIssuer)
+        OutlinedTextField(issuerCode, { issuerCode = it }, Modifier.fillMaxWidth(), label = { Text("Access code") },
+            keyboardOptions = Addresses.copy(keyboardType = KeyboardType.Password), visualTransformation = PasswordVisualTransformation(),
+            singleLine = true, enabled = !savingIssuer)
+        OutlinedButton({
+            savingIssuer = true
+            scope.launch {
+                try {
+                    graph.saveCallIssuer(issuerAddress, issuerCode)
+                    issuerStatus = if (graph.callIssuer == null) "Login service removed." else "Saved for your next call."
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: IllegalArgumentException) {
+                    issuerStatus = "Enter an HTTPS address and the operator's access code, or clear both fields."
+                } catch (_: Exception) {
+                    issuerStatus = "The login service could not be saved. Try again."
+                } finally {
+                    savingIssuer = false
+                }
+            }
+        }, enabled = !savingIssuer) { Text("Save login service") }
+        if (issuerStatus.isNotEmpty()) Text(issuerStatus, style = MaterialTheme.typography.bodySmall)
     }
     OutlinedButton({ forget = true }, Modifier.fillMaxWidth(), colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error)) { Text("Forget this phone") }
     if (forget) AlertDialog(
