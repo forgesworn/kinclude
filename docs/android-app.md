@@ -115,6 +115,7 @@ Kinclude's screens are its own.
 
   Each step is saved as a screenshot in the `emulator-screens-and-report`
   artifact.
+- **On real phones (9 December 2026),** a Pixel 8 running GrapheneOS and a OnePlus 8T: pairing, a family room, messages both ways, a background notification, a voice call and a tier move by agreement. Family-test APKs are built and signed with `android/scripts/build-family-test.sh`.
 - **Next:**
   - a child's phone signing through the guardian's My Signet (NIP-46);
   - Android telecom (`ConnectionService`) for calls;
