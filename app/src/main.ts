@@ -84,6 +84,11 @@ const browserCalls: CallEnvironment = {
     if (!navigator.mediaDevices?.getUserMedia) throw new Error('This browser cannot reach a microphone or camera here.')
     return navigator.mediaDevices.getUserMedia(c)
   },
+  streamFor: (track, into) => {
+    const stream = (into as unknown as MediaStream | undefined) ?? new MediaStream()
+    stream.addTrack(track as unknown as MediaStreamTrack)
+    return stream as unknown as StreamLike
+  },
 }
 
 /** One call per room, kept while the person moves around the app, so going

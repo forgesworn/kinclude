@@ -5,11 +5,14 @@ you both chose. Part of the [Kindred](https://kindred.software) suite.
 
 ## Status
 
-Version 1 is built: a TypeScript library and a phone-first web client,
-tested end to end in real browsers against an offline relay. It is not
-released. Voice and video calls work in every room. There is no Android
-shell yet and no photos or files, and the "people you know" list is kept
-by hand rather than read from My Signet.
+The Android app is released (0.2.1; see [`docs/android-app.md`](docs/android-app.md)).
+It is the app families use. Its calls run on KithMoot's call model, so they
+cross between Kinclude and the KithMoot apps, and a call server is only ever
+one a person sets up or is given. The TypeScript library and the phone-first
+web client in `app/` are its twin, tested end to end in real browsers against
+an offline relay; the web client is a test harness and is not published.
+There are no photos or files yet, and the "people you know" list is kept by
+hand rather than read from My Signet.
 [`docs/design.md`](docs/design.md) §11–13 says what was decided and what
 was left out.
 

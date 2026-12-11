@@ -76,6 +76,8 @@ export interface PeerConnectionLike {
 export interface CallEnvironment {
   createPeerConnection(config: { iceServers: Array<{ urls: string | string[]; username?: string; credential?: string }> }): PeerConnectionLike
   getUserMedia(constraints: { audio: boolean; video: boolean }): Promise<StreamLike>
+  /** A stream for a track that arrived without one, adding it to [into] if given. */
+  streamFor?(track: TrackLike, into: StreamLike | undefined): StreamLike
 }
 
 export interface CallPeer {
@@ -152,6 +154,14 @@ export class RoomCall {
   private opens = 0
   private releaseOpen: (() => void) | undefined
   private timer: ReturnType<typeof setInterval> | undefined
+  /** One step at a time, as the Kotlin twin's single-threaded engine: two steps interleaving at their
+   *  awaits could both renegotiate one connection and cross their own offers. */
+  private queue: Promise<unknown> = Promise.resolve()
+  private serial<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.queue.then(fn, fn)
+    this.queue = run.catch(() => {})
+    return run
+  }
 
   constructor(room: KincludeRoom, env: CallEnvironment, opts: CallOptions = {}) {
     this.room = room
@@ -203,7 +213,7 @@ export class RoomCall {
   private startMesh(): void {
     if (this.unwatchSignals) return
     const ctx = this.ctx()
-    this.unwatchSignals = ctx.transport.subscribe([{ kinds: [SIGNAL_WRAP_KIND], '#p': [ctx.device] }], (e) => void this.onSignal(e))
+    this.unwatchSignals = ctx.transport.subscribe([{ kinds: [SIGNAL_WRAP_KIND], '#p': [ctx.device] }], (e) => void this.serial(() => this.onSignal(e)))
   }
 
   private stopMesh(): void {
@@ -307,7 +317,7 @@ export class RoomCall {
     this.id = call
     await this.room.postCall(call, 'join', this.video)
     await this.room.roster.set({ id: call, since: this.since }, this.tracks())
-    await this.reconcile()
+    await this.reconcileNow()
     this.changed()
   }
 
@@ -331,7 +341,9 @@ export class RoomCall {
     p.pc.close()
   }
 
-  private async reconcile(): Promise<void> {
+  private reconcile(): Promise<void> { return this.serial(() => this.reconcileNow()) }
+
+  private async reconcileNow(): Promise<void> {
     if (this.status === 'on' && this.id) {
       const top = liveCalls([...this.onCalls().map((p): [string, CallMembership] => [p.entry.device, p.entry.call!]), [this.ctx().device, { id: this.id, since: this.since }]])[0]!
       if (top.id !== this.id) { await this.switchTo(top.id); return }
@@ -365,11 +377,11 @@ export class RoomCall {
       const waiting = this.pendingOffers.get(device)
       if (waiting) {
         this.pendingOffers.delete(device)
-        void this.onOffer(peer, waiting.body.sdp!)
+        await this.onOffer(peer, waiting.body.sdp!).catch((err) => console.error('kinclude: call offer failed', err))
         continue
       }
-      if (me > device) void this.offer(peer)
-      else peer.politeWait = setTimeout(() => { if (!peer.pc.remoteDescription && !peer.offered) void this.offer(peer) }, this.opts.politeOfferMs ?? 3_000)
+      if (me > device) await this.offer(peer).catch((err) => console.error('kinclude: call offer failed', err))
+      else peer.politeWait = setTimeout(() => void this.serial(async () => { if (!peer.pc.remoteDescription && !peer.offered) await this.offer(peer) }), this.opts.politeOfferMs ?? 3_000)
     }
   }
 
@@ -383,7 +395,7 @@ export class RoomCall {
       if (e.candidate) void this.send(device, { type: 'ice', candidate: JSON.stringify(e.candidate.toJSON()) })
     }
     pc.ontrack = (e) => {
-      peer.stream = e.streams[0] ?? peer.stream
+      peer.stream = e.streams[0] ?? this.env.streamFor?.(e.track, peer.stream) ?? peer.stream
       this.changed()
     }
     pc.onconnectionstatechange = () => this.changed()
@@ -572,7 +584,9 @@ export class RoomCall {
     this.status = 'idle'
     // Still in the room: the connections stay, carrying nothing. Gone from it: they close.
     if (this.opens > 0) {
-      for (const p of [...this.peerMap.values()]) if (p.sending) { p.sending = false; await this.renegotiate(p).catch(() => {}) }
+      await this.serial(async () => {
+        for (const p of [...this.peerMap.values()]) if (p.sending) { p.sending = false; await this.renegotiate(p).catch(() => {}) }
+      })
     } else this.stopMesh()
     this.stopLocal()
     this.ended = reason
