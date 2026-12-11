@@ -548,6 +548,9 @@ function RoomScreen({ room, back }: { room: KincludeRoom; back: () => void }) {
   const [reason, setReason] = useState('')
   const [inviting, setInviting] = useState(false)
   const bottom = useRef<HTMLDivElement>(null)
+  // While the room is open this device shows in its roster, as KithMoot's
+  // clients do, so a call can find it and it can find the call.
+  useEffect(() => room.roster.hold(), [room])
 
   // A guardian who chose to read keeps reading while the room is open: each
   // new message is receipted before it is shown, never after.

@@ -14,6 +14,8 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Call
+import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -52,7 +54,7 @@ fun botOf(owner: String?, names: (String) -> String): String? = owner?.let { "${
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun KithMootChatScreen(graph: AppGraph, roomId: String, back: () -> Unit) {
+fun KithMootChatScreen(graph: AppGraph, roomId: String, back: () -> Unit, call: () -> Unit) {
     val household by graph.household.collectAsStateWithLifecycle()
     val h = household ?: return
     val room = h.kithmoot[roomId] ?: run { back(); return }
@@ -61,6 +63,8 @@ fun KithMootChatScreen(graph: AppGraph, roomId: String, back: () -> Unit) {
     val scope = rememberCoroutineScope()
     var text by remember { mutableStateOf("") }
     var leaving by remember { mutableStateOf(false) }
+    val startCall = rememberCall(graph, room, onStarted = call)
+    androidx.compose.runtime.LaunchedEffect(roomId) { graph.callFor(room) }
     Scaffold(
         topBar = {
             TopAppBar(
@@ -72,7 +76,13 @@ fun KithMootChatScreen(graph: AppGraph, roomId: String, back: () -> Unit) {
                             style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 },
-                actions = { TextButton({ leaving = true }) { Text("Leave") } },
+                actions = {
+                    if (v.reading && graph.canStartCall(room)) {
+                        IconButton({ startCall(true) }) { Icon(Icons.Filled.Videocam, "Video call") }
+                        IconButton({ startCall(false) }) { Icon(Icons.Filled.Call, "Voice call") }
+                    }
+                    TextButton({ leaving = true }) { Text("Leave") }
+                },
             )
         },
         bottomBar = {

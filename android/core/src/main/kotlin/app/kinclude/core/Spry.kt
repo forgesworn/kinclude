@@ -1,0 +1,480 @@
+package app.kinclude.core
+
+import dev.forgesworn.kithmoot.crypto.Digests
+import dev.forgesworn.kithmoot.crypto.Entropy
+import dev.forgesworn.kithmoot.crypto.hexToBytes
+import dev.forgesworn.kithmoot.crypto.toHex
+import dev.forgesworn.kithmoot.protocol.Events
+import dev.forgesworn.kithmoot.protocol.SPRY_GRANT_SECONDS
+import dev.forgesworn.kithmoot.protocol.SpryKey
+import dev.forgesworn.kithmoot.protocol.SpryOffer
+import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.int
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.long
+import kotlinx.serialization.json.longOrNull
+import kotlinx.serialization.json.put
+import java.net.URI
+import java.util.Base64
+
+/**
+ * A call server a family runs for itself: Spry on a ForgeSworn node, used the
+ * way KithMoot uses it (spry-turn `docs/api.md`, "Room-grant paths"; KithMoot
+ * `media/SpryClient.kt` and `media/SpryRoomAccess.kt`). Kinclude names no
+ * server of its own: a phone reaches one only when its person pairs with a
+ * node from a link its owner made, or uses one another member shared in a
+ * room.
+ *
+ * Every request is a signed `POST` (NIP-98, kind 27235) by a key this phone
+ * holds itself: the pairing's own key, or the room device's Spry key. The
+ * person's own key never signs here, so a signer app never asks.
+ */
+interface SpryHttp {
+    /** POST [body] to [url] with [authorization]; no Origin header, cookies
+     *  or redirects. Returns the status and the body, or throws on no answer. */
+    suspend fun post(url: String, body: ByteArray, authorization: String): Pair<Int, String>
+}
+
+/** A Spry request that failed: [status] is the node's (403 refused, 404 not
+ *  known, 409 out of date, 429 busy), or 0 when it could not be reached. */
+class SpryException(val status: Int, message: String = SPRY_HINT) : Exception(message)
+
+const val SPRY_HINT = "Your call server could not be reached. Check the pairing and try again."
+const val SPRY_SHARED_UNAVAILABLE = "The call server shared in this room is not available right now."
+private val CODE = Regex("^[A-Za-z0-9_-]{43}$")
+private val KEY = Regex("^[0-9a-f]{64}$")
+private val TURN_URL = Regex("""(turns?):([a-z0-9.-]+):([1-9][0-9]{0,4})\?transport=(udp|tcp)""")
+private const val MAX_SAFE_INTEGER = 9_007_199_254_740_991L
+
+/** The paths a Spry node answers; nothing else is ever asked. */
+val SPRY_PATHS = setOf("/v1/pairings/claim", "/v1/pairings/remove-self", "/v1/grants", "/v1/grants/remove",
+    "/v1/grants/devices", "/v1/grants/vouch", "/v1/credentials")
+
+/** A node's address: a public HTTPS origin, nothing else. KithMoot's private
+ *  `spry:` control endpoints are left to KithMoot. */
+fun spryHttpsEndpoint(value: String): String {
+    val url = runCatching { URI(value) }.getOrNull()
+    val host = url?.host
+    require(value.length <= 2048 && url != null && url.scheme == "https" && host != null && url.userInfo == null &&
+        (url.rawPath.isNullOrEmpty() || url.rawPath == "/") && url.rawQuery == null && url.rawFragment == null &&
+        host.contains('.') && !host.endsWith('.') && !Regex("(?:^|\\.)(?:localhost|local|internal|invalid|test)$").containsMatchIn(host) &&
+        !Regex("^\\[|^[0-9.]+$").containsMatchIn(host)) { "A call server needs a public HTTPS address." }
+    return "https://" + host.lowercase() + (if (url.port != -1) ":" + url.port else "")
+}
+
+/** A one-use pairing link from a node (`…#spry=<base64url JSON>`). */
+data class SpryPairLink(val endpoint: String, val code: String, val expiresAt: Long) {
+    override fun toString() = "SpryPairLink(redacted)"
+    companion object {
+        fun parse(text: String, now: Long): SpryPairLink = try {
+            val url = text.trim()
+            require(url.length <= 4096)
+            val fragment = URI(url).rawFragment ?: error("no pairing")
+            require(fragment.startsWith("spry="))
+            val raw = Json.parseToJsonElement(Base64.getUrlDecoder().decode(fragment.substring(5)).toString(Charsets.UTF_8)).jsonObject
+            require(raw.getValue("v").jsonPrimitive.int == 1)
+            val endpoint = spryHttpsEndpoint(raw.getValue("endpoint").jsonPrimitive.content)
+            val code = raw.getValue("code").jsonPrimitive.content
+            val expiresAt = raw.getValue("expiresAt").jsonPrimitive.long
+            require(CODE.matches(code) && expiresAt > now && expiresAt <= now + 360)
+            SpryPairLink(endpoint, code, expiresAt)
+        } catch (_: Exception) {
+            throw IllegalArgumentException("This pairing link has expired or is not one. Make a new one on your node and try again.")
+        }
+    }
+}
+
+/** This phone's pairing with a node: its address, the pairing id and the
+ *  pairing's own key. Kept sealed on the phone, never synced or shared. */
+data class SpryPairing(val endpoint: String, val id: String, val secretKey: String) {
+    override fun toString() = "SpryPairing(redacted)"
+    fun toJson() = buildJsonObject { put("v", 1); put("endpoint", endpoint); put("id", id); put("secretKey", secretKey) }
+    companion object {
+        fun fromJson(raw: JsonObject): SpryPairing? = runCatching {
+            require(raw.getValue("v").jsonPrimitive.int == 1)
+            val id = raw.getValue("id").jsonPrimitive.content
+            val key = raw.getValue("secretKey").jsonPrimitive.content
+            require(CODE.matches(id) && KEY.matches(key))
+            SpryPairing(spryHttpsEndpoint(raw.getValue("endpoint").jsonPrimitive.content), id, key)
+        }.getOrNull()
+    }
+}
+
+/** A five-minute call-server login. */
+data class SpryLogin(val urls: List<String>, val username: String, val credential: String, val expiresAt: Long, val accessExpiresAt: Long) {
+    override fun toString() = "SpryLogin(redacted)"
+    fun iceServers(): List<IceServer> = urls.map { IceServer(it, username, credential) }
+}
+
+data class SpryDevicesChange(val add: List<String> = emptyList(), val remove: List<String> = emptyList(), val seal: Boolean = false)
+data class SpryDevicesAnswer(val sealed: Boolean, val enforced: Boolean, val devices: Int)
+
+/** The room device's Spry signing key: KithMoot's `SpryKey`, the same bytes. */
+fun roomSpryKey(deviceSk: ByteArray): ByteArray = SpryKey.secret(deviceSk)
+
+class SpryClient(private val http: SpryHttp, private val now: () -> Long = { System.currentTimeMillis() / 1000 }) {
+
+    /** The NIP-98 header for one request: bound to its URL, method and body. */
+    fun authorization(url: String, body: ByteArray, key: ByteArray): String {
+        val event = Events.sign(key, 27235, now(),
+            listOf(listOf("u", url), listOf("method", "POST"), listOf("payload", Digests.sha256(body).toHex()),
+                listOf("nonce", Base64.getUrlEncoder().withoutPadding().encodeToString(Entropy.bytes(32)))), "")
+        return "Nostr " + Base64.getEncoder().encodeToString(event.toCompactJson().toByteArray(Charsets.UTF_8))
+    }
+
+    private suspend fun request(endpoint: String, path: String, body: JsonObject, key: ByteArray): JsonObject {
+        require(path in SPRY_PATHS)
+        val origin = spryHttpsEndpoint(endpoint)
+        val bytes = body.toString().toByteArray(Charsets.UTF_8)
+        require(bytes.size <= 8192)
+        val (status, text) = try { http.post(origin + path, bytes, authorization(origin + path, bytes, key)) }
+            catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (_: Exception) { throw SpryException(0) }
+        if (status !in 200..299) throw SpryException(if (status in 400..599) status else 0)
+        return runCatching { require(text.length <= 8192); Json.parseToJsonElement(text).jsonObject }.getOrElse { throw SpryException(0) }
+    }
+
+    /** Claim a pairing link with a fresh key of this phone's own. */
+    suspend fun pair(link: SpryPairLink): SpryPairing {
+        val key = Entropy.bytes(32)
+        val answer = request(link.endpoint, "/v1/pairings/claim", buildJsonObject { put("code", link.code) }, key)
+        val id = answer["id"]?.jsonPrimitive?.contentOrNull
+        if (answer["endpoint"]?.jsonPrimitive?.contentOrNull?.let { runCatching { spryHttpsEndpoint(it) }.getOrNull() } != link.endpoint ||
+            id == null || !CODE.matches(id)) throw SpryException(0, "The node's answer was not understood.")
+        return SpryPairing(link.endpoint, id, key.toHex())
+    }
+
+    /** This pairing's grant for one room: one per room, renewed in place. */
+    suspend fun grant(pair: SpryPairing, roomId: String): SpryOffer {
+        val scope = Digests.hmacSha256(pair.secretKey.hexToBytes(), "spry-scope-v1:$roomId".toByteArray(Charsets.UTF_8)).toHex()
+        val answer = request(pair.endpoint, "/v1/grants", buildJsonObject { put("pairing", pair.id); put("scope", scope) }, pair.secretKey.hexToBytes())
+        val offer = SpryOffer.parse(answer, now()) ?: throw SpryException(0, "The node's answer was not understood.")
+        if (offer.endpoint != pair.endpoint) throw SpryException(0, "The node's answer was not understood.")
+        return offer
+    }
+
+    /** A login from [offer], signed by this room device's Spry [key]. */
+    suspend fun credentials(offer: SpryOffer, key: ByteArray, shared: Boolean): SpryLogin {
+        val t = now()
+        if (offer.expiresAt <= t || offer.expiresAt > t + SPRY_GRANT_SECONDS + 60)
+            throw SpryException(403, if (shared) SPRY_SHARED_UNAVAILABLE else "Your call server's access for this room has expired.")
+        val answer = try { request(offer.endpoint, "/v1/credentials", buildJsonObject { put("grant", offer.token) }, key) }
+            catch (e: SpryException) { if (shared) throw SpryException(e.status, SPRY_SHARED_UNAVAILABLE) else throw e }
+        return parseLogin(offer.endpoint, answer, t)
+    }
+
+    /** Register or drop room devices' Spry keys on this pairing's grant. */
+    suspend fun registerDevices(pair: SpryPairing, offer: SpryOffer, change: SpryDevicesChange, revision: Long): SpryDevicesAnswer {
+        val add = keys(change.add, 32); val remove = keys(change.remove, 32)
+        require(add.none { it in remove } && revision in 0..MAX_SAFE_INTEGER && offer.endpoint == pair.endpoint)
+        val answer = request(pair.endpoint, "/v1/grants/devices", buildJsonObject {
+            put("v", 1); put("pairing", pair.id); put("grant", offer.token)
+            put("add", JsonArray(add.map(::JsonPrimitive))); put("remove", JsonArray(remove.map(::JsonPrimitive)))
+            if (change.seal) put("seal", true)
+            put("revision", revision)
+        }, pair.secretKey.hexToBytes())
+        val sealed = answer.flag("sealed"); val enforced = answer.flag("enforced"); val devices = answer.count("devices")
+        if (answer.count("v") != 1 || sealed == null || enforced == null || devices == null) throw SpryException(0, "The node's answer was not understood.")
+        return SpryDevicesAnswer(sealed, enforced, devices)
+    }
+
+    /** Vouch, as a registered device, for up to four newcomers' keys. */
+    suspend fun vouch(offer: SpryOffer, key: ByteArray, add: List<String>): Int {
+        val k = keys(add, 4); require(k.isNotEmpty())
+        val answer = request(offer.endpoint, "/v1/grants/vouch", buildJsonObject {
+            put("v", 1); put("grant", offer.token); put("add", JsonArray(k.map(::JsonPrimitive)))
+        }, key)
+        return answer.count("added")?.takeIf { answer.count("v") == 1 } ?: throw SpryException(0, "The node's answer was not understood.")
+    }
+
+    suspend fun removeGrant(pair: SpryPairing, offer: SpryOffer) {
+        val answer = request(pair.endpoint, "/v1/grants/remove", buildJsonObject { put("pairing", pair.id); put("grant", offer.token) }, pair.secretKey.hexToBytes())
+        if (answer.flag("removed") != true) throw SpryException(0, "The node's answer was not understood.")
+    }
+
+    suspend fun unpair(pair: SpryPairing) {
+        request(pair.endpoint, "/v1/pairings/remove-self", buildJsonObject { put("id", pair.id) }, pair.secretKey.hexToBytes())
+    }
+
+    private fun keys(list: List<String>, most: Int): List<String> = list.distinct().also { require(it.size <= most && it.all(KEY::matches)) }
+    private fun JsonObject.flag(name: String): Boolean? = (this[name] as? JsonPrimitive)?.takeIf { !it.isString }?.booleanOrNull
+    private fun JsonObject.count(name: String): Int? = (this[name] as? JsonPrimitive)?.takeIf { !it.isString }?.longOrNull
+        ?.takeIf { it in 0..MAX_SAFE_INTEGER }?.let { minOf(it, Int.MAX_VALUE.toLong()).toInt() }
+
+    companion object {
+        /** A node's login, held to what a node may hand out: its own host's
+         *  TURN URLs (or `turns:` on `turn.<host>:443`), a TURN REST username
+         *  whose prefix is its expiry, at most six minutes away. */
+        fun parseLogin(endpoint: String, answer: JsonObject, now: Long): SpryLogin = try {
+            val host = requireNotNull(URI(endpoint).host)
+            val urls = answer.getValue("urls").jsonArray.map { require(it.jsonPrimitive.isString); it.jsonPrimitive.content }
+            require(urls.size in 1..4 && urls.all { u ->
+                u == "turns:turn.$host:443?transport=tcp" || TURN_URL.matchEntire(u)?.destructured?.let { (scheme, address, port, transport) ->
+                    address == host && port.toInt() <= 65535 && (scheme == "turn" || transport == "tcp") } == true
+            })
+            val username = answer.getValue("username").jsonPrimitive.content
+            val credential = answer.getValue("credential").jsonPrimitive.content
+            val expires = answer.getValue("expiresAt").jsonPrimitive.long
+            val access = answer.getValue("accessExpiresAt").jsonPrimitive.long
+            require(expires > now && expires <= now + 360 && Regex("^[0-9]{1,12}:[a-f0-9]{24}$").matches(username) &&
+                username.substringBefore(':').toLong() == expires && Regex("^[A-Za-z0-9+/]{27}=$").matches(credential) &&
+                access >= expires && access <= now + SPRY_GRANT_SECONDS + 60)
+            SpryLogin(urls, username, credential, expires, access)
+        } catch (_: Exception) { throw SpryException(0, "The node's answer was not understood.") }
+    }
+}
+
+/** A present device as the room's roster shows it, for registering and vouching. */
+data class SpryRosterRow(val participant: String, val device: String, val spryKey: String?, val agent: Boolean)
+
+const val SPRY_KEYS_PER_PARTICIPANT = 2
+const val SPRY_GRANT_HEADROOM = 56
+const val SPRY_VOUCH_FRESH_SECONDS = 600L
+/** Renew a login when this little of it is left, as KithMoot does. */
+const val SPRY_RENEW_SECONDS = 90L
+/** Renew a room grant when this little of its 30 days is left. */
+const val SPRY_REGRANT_SECONDS = 360L
+
+/**
+ * The registrar for this phone's own room grant: KithMoot's `SpryRegistrar`,
+ * rule for rule. Its own key always; present members' keys only where it
+ * shares; never an agent's; two keys a person; removals and the seal each in
+ * a request of their own; a seal once every present person's device has a key.
+ */
+class SpryRegistrar(private val ownKey: String, private val ownParticipant: String, private val clock: () -> Long) {
+    private var registeredFor: String? = null
+    private val registered = LinkedHashMap<String, String>()
+    private val seen = LinkedHashMap<String, MutableSet<String>>()
+    var sealed = false; private set
+    var grantDevices = 0; private set
+    private var revision = clock()
+    private var unsupportedUntil = 0L
+
+    fun unsupported() = clock() < unsupportedUntil
+    fun reset() { registeredFor = null; registered.clear(); sealed = false }
+
+    suspend fun register(token: String, roster: List<SpryRosterRow>, removed: Set<String>, share: Boolean,
+                         send: suspend (SpryDevicesChange, Long) -> SpryDevicesAnswer) {
+        if (unsupported()) return
+        if (registeredFor != token) { registeredFor = token; registered.clear(); sealed = false; grantDevices = 0 }
+        for (row in roster) {
+            val key = row.spryKey ?: continue
+            if (key == ownKey || row.participant in removed) continue
+            seen.getOrPut(row.participant) { linkedSetOf() } += key
+        }
+        val remove = ArrayList<String>()
+        val it = seen.entries.iterator()
+        while (it.hasNext()) {
+            val (participant, keys) = it.next()
+            if (participant !in removed) continue
+            for (k in keys) { remove += k; registered.remove(k) }
+            it.remove()
+        }
+        for (batch in remove.chunked(32)) request(SpryDevicesChange(remove = batch), send)
+
+        val add = ArrayList<Pair<String, String>>()
+        if (ownKey !in registered) add += ownKey to ownParticipant
+        val per = HashMap<String, Int>()
+        for (owner in registered.values) per[owner] = (per[owner] ?: 0) + 1
+        if (share) for (row in roster) {
+            val key = row.spryKey ?: continue
+            if (row.agent || key == ownKey || key in registered || row.participant in removed || add.any { it.first == key }) continue
+            val n = per[row.participant] ?: 0
+            if (n >= SPRY_KEYS_PER_PARTICIPANT) continue
+            per[row.participant] = n + 1
+            add += key to row.participant
+        }
+        while (add.isNotEmpty()) {
+            val own = add.first().first == ownKey
+            val room = if (own) 32 else minOf(32, SPRY_GRANT_HEADROOM - grantDevices)
+            if (room <= 0) break
+            val batch = add.take(room)
+            repeat(batch.size) { add.removeAt(0) }
+            request(SpryDevicesChange(add = batch.map { it.first }), send)
+            for ((k, p) in batch) registered[k] = p
+        }
+        val ready = roster.isNotEmpty() && roster.all { it.agent || it.spryKey != null } && ownKey in registered
+        if (!sealed && ready) request(SpryDevicesChange(seal = true), send)
+    }
+
+    private suspend fun request(change: SpryDevicesChange, send: suspend (SpryDevicesChange, Long) -> SpryDevicesAnswer) {
+        var attempt = 0
+        while (true) {
+            revision = maxOf(clock(), revision + 1)
+            try { val a = send(change, revision); sealed = a.sealed; grantDevices = a.devices; return }
+            catch (e: SpryException) {
+                if (e.status == 409 && attempt++ == 0) continue
+                if (e.status == 404) unsupportedUntil = clock() + 3_600_000
+                throw e
+            }
+        }
+    }
+}
+
+/** Members vouch for devices that arrive after them, once each, while their
+ *  own login from the shared grant is under ten minutes old: KithMoot's
+ *  `SpryVoucher`. */
+class SpryVoucher(private val selfDevice: String, private val ownKey: String, private val now: () -> Long) {
+    data class Vouch(val offer: SpryOffer, val key: String)
+    private val redeemedAt = HashMap<String, Long>()
+    private val vouched = HashSet<String>()
+    private var base: Set<String>? = null
+    private val per = HashMap<String, Int>()
+
+    @Synchronized fun redeemed(offer: SpryOffer) { redeemedAt[offer.endpoint + ":" + offer.token] = now() }
+
+    @Synchronized fun due(candidates: List<SpryOffer?>, ownToken: String?, roster: List<SpryRosterRow>): List<Vouch> {
+        val t = now()
+        val offer = candidates.firstOrNull { c -> c != null && c.token != ownToken && t - (redeemedAt[c.endpoint + ":" + c.token] ?: Long.MIN_VALUE / 2) < SPRY_VOUCH_FRESH_SECONDS }
+            ?: return emptyList()
+        val present = base ?: run { base = roster.map { it.device }.toSet(); return emptyList() }
+        val out = ArrayList<Vouch>()
+        for (row in roster) {
+            val key = row.spryKey ?: continue
+            if (row.agent || row.device == selfDevice || key == ownKey || row.device in present || row.device in vouched) continue
+            val n = per[row.participant] ?: 0
+            if (n >= SPRY_KEYS_PER_PARTICIPANT) continue
+            per[row.participant] = n + 1
+            vouched += row.device
+            out += Vouch(offer, key)
+        }
+        return out
+    }
+}
+
+/** The public half of a room device's Spry key, as a roster entry carries it. */
+fun spryPublicKey(deviceSk: ByteArray): String = SpryKey.publicKeyHex(deviceSk)
+
+/**
+ * One room's call server: KithMoot's `SpryRoomAccess`, cut to what Kinclude
+ * needs. A paired phone holds its own grant in the room and registers its own
+ * key, so its calls use its own server everywhere. It shares that server (puts
+ * the offer in the room and registers the other members' keys) only in a room
+ * it made, or where its person chose to. Every phone uses an offer another
+ * member shared, and vouches for devices that arrive after it.
+ *
+ * Logins are fetched only for a call: [prepare] before one, [renew] during
+ * one. Nothing here polls while no call is on.
+ */
+class RoomSpry(
+    private val client: SpryClient,
+    private val pairing: () -> SpryPairing?,
+    private val roomId: String,
+    deviceSk: ByteArray,
+    private val participant: String,
+    device: String,
+    private val madeHere: Boolean,
+    private val chosen: () -> Boolean,
+    private val roster: () -> List<SpryRosterRow>,
+    private val removed: () -> Set<String>,
+    private val publishOffer: suspend (SpryOffer) -> Unit,
+    private val now: () -> Long = { System.currentTimeMillis() / 1000 },
+) {
+    private val key = roomSpryKey(deviceSk)
+    val publicKey: String = spryPublicKey(deviceSk)
+    private val registrar = SpryRegistrar(publicKey, participant) { now() * 1000 }
+    private val voucher = SpryVoucher(device, publicKey, now)
+    private val lock = kotlinx.coroutines.sync.Mutex()
+    private var own: SpryOffer? = null
+    private var shared: SpryOffer? = null
+    private val withdrawn = HashSet<String>()
+    private val logins = LinkedHashMap<String, SpryLogin>()
+    /** What the last request that failed said, for the call screen. */
+    @Volatile var problem: String? = null; private set
+
+    fun sharing(): Boolean = pairing() != null && (madeHere || chosen())
+
+    /** An offer the room's descriptors carry, from another member. */
+    fun onSharedOffer(offer: SpryOffer) {
+        if (offer.token in withdrawn || runCatching { spryHttpsEndpoint(offer.endpoint) }.isFailure) return
+        if (own?.token == offer.token) return
+        shared = offer
+    }
+
+    /** Whether any server could carry a call here: this phone's own, or one shared. */
+    fun available(): Boolean = pairing() != null || shared?.let { it.expiresAt > now() } == true
+
+    /** Make sure this phone's own grant is current, registered and, where it
+     *  shares, published. Called when the room opens and its roster changes. */
+    suspend fun maintain() = lock.withLock { maintainLocked() }
+
+    private suspend fun maintainLocked() {
+        val pair = pairing() ?: run { own = null; return }
+        if (own?.endpoint != pair.endpoint) { own = null; registrar.reset() }
+        if ((own?.expiresAt ?: 0) - now() < SPRY_REGRANT_SECONDS) {
+            own = try { client.grant(pair, roomId) } catch (e: SpryException) { problem = e.message; null }
+        }
+        val mine = own ?: return
+        runCatching { registrar.register(mine.token, roster(), removed(), sharing()) { c, r -> client.registerDevices(pair, mine, c, r) } }
+        if (sharing()) runCatching { publishOffer(mine) }
+        for (v in voucher.due(listOf(shared), mine.token, roster())) runCatching { client.vouch(v.offer, key, listOf(v.key)) }
+    }
+
+    /** The call servers for a call starting now, or empty when none answers. */
+    suspend fun prepare(): List<IceServer> = lock.withLock {
+        if (pairing() != null) maintainLocked()
+        refreshLogins()
+        best()
+    }
+
+    /** During a call: new servers when a login was renewed, else null. */
+    suspend fun renew(): List<IceServer>? = lock.withLock {
+        val before = best()
+        refreshLogins()
+        best().takeIf { it != before && it.isNotEmpty() }
+    }
+
+    private suspend fun refreshLogins() {
+        val t = now()
+        logins.entries.removeAll { it.value.expiresAt <= t }
+        problem = null
+        for (offer in listOfNotNull(own, shared).distinctBy { it.token }) {
+            if (offer.expiresAt <= t || offer.token in withdrawn) continue
+            val id = offer.endpoint + ":" + offer.token
+            if ((logins[id]?.expiresAt ?: 0) - t > SPRY_RENEW_SECONDS) continue
+            val mine = offer.token == own?.token
+            try {
+                logins[id] = client.credentials(offer, key, shared = !mine)
+                if (!mine) voucher.redeemed(offer)
+            } catch (e: SpryException) {
+                problem = e.message
+                if (mine && e.status == 403) own = null
+            }
+        }
+        val o = own
+        if (o != null) for (v in voucher.due(listOf(shared), o.token, roster())) runCatching { client.vouch(v.offer, key, listOf(v.key)) }
+        else for (v in voucher.due(listOf(shared), null, roster())) runCatching { client.vouch(v.offer, key, listOf(v.key)) }
+    }
+
+    /** This phone's own server first, then the shared one. */
+    private fun best(): List<IceServer> {
+        val order = listOfNotNull(own, shared).map { it.endpoint + ":" + it.token }
+        return (order.firstNotNullOfOrNull { logins[it] } ?: logins.values.firstOrNull())?.iceServers() ?: emptyList()
+    }
+
+    /** Stop sharing here: the grant is dropped at the node, so access already
+     *  handed out ends within five minutes, and a fresh one, never published,
+     *  carries this phone's own calls. */
+    suspend fun stopSharing() = lock.withLock {
+        val pair = pairing() ?: return@withLock
+        val mine = own ?: return@withLock
+        withdrawn += mine.token
+        own = null; registrar.reset()
+        runCatching { client.removeGrant(pair, mine) }
+    }
+
+    /** Leaving the room: drop this phone's grant for it. */
+    suspend fun leave() = lock.withLock {
+        val pair = pairing(); val mine = own
+        if (pair != null && mine != null) runCatching { client.removeGrant(pair, mine) }
+        own = null
+    }
+}

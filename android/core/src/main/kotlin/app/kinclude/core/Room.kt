@@ -36,6 +36,18 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import dev.forgesworn.kithmoot.protocol.CallBell
+import dev.forgesworn.kithmoot.protocol.CallBellState
+import dev.forgesworn.kithmoot.protocol.CallMembership
+import dev.forgesworn.kithmoot.protocol.EncodeCallBellOptions
+import dev.forgesworn.kithmoot.protocol.EpochKeys
+import dev.forgesworn.kithmoot.protocol.KIND_CALL_BELL
+import dev.forgesworn.kithmoot.protocol.callBellListenTags
+import dev.forgesworn.kithmoot.protocol.decodeCallBellEvent
+import dev.forgesworn.kithmoot.protocol.encodeCallBellEvent
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
@@ -93,12 +105,20 @@ data class RoomView(
     val openable: List<String>,
     val call: CallNow?,
     val callLog: List<CallRecord>,
+    /** A call somebody else rang for here, from either app, that still rings. */
+    val ringing: Ring? = null,
+    /** Calls the room's bells have spoken of: for these, the bells alone decide ringing. */
+    val belled: Set<String> = emptySet(),
 )
 
 /** What a call needs from its room (`CallContext` in the TypeScript). */
 class CallContext(
     val roomId: String, val me: String, val device: String, val deviceSk: ByteArray, val credential: NostrEvent,
-    val transport: RelayTransport, val now: () -> Long, val epoch: Pair<Int, ByteArray>?, val readers: List<String>,
+    val transport: RelayTransport, val now: () -> Long,
+    /** The current epoch, or null while this phone cannot read the room. */
+    val epoch: EpochKeys?,
+    /** Whether a person may be on this room's calls: in a family room, a reader. */
+    val admits: (String) -> Boolean,
 )
 
 class RoomOptions(
@@ -134,8 +154,8 @@ suspend fun requestPersistentAdmission(transport: RelayTransport, invitation: Ro
 }
 
 @OptIn(ExperimentalCoroutinesApi::class)
-class KincludeRoom(private val opts: RoomOptions) {
-    val roomId: String
+class KincludeRoom(private val opts: RoomOptions) : CallRoom {
+    override val roomId: String
     val roomKey: ByteArray
     val authority: String = opts.secrets.authority
     val device: String
@@ -192,6 +212,15 @@ class KincludeRoom(private val opts: RoomOptions) {
     private val ready = CompletableDeferred<Unit>()
     private var closed = false
     private val listeners = LinkedHashSet<() -> Unit>()
+    @Volatile private var readingKeys: EpochKeys? = null
+    private val bells = LinkedHashMap<String, CallBell>()
+    private var bellSub: Pair<String, () -> Unit>? = null
+    private var bellTimer: Job? = null
+    /** Who is here: KithMoot's roster, published while a screen or a call holds it. */
+    override val roster: RoomRoster by lazy {
+        RoomRoster(opts.transport, me, device, deviceSk, { credential }, opts.name, roomId, { readingKeys }, opts.now,
+            onChange = { queueSettle() })
+    }
 
     init {
         val room = deriveRoom(secret)
@@ -235,7 +264,7 @@ class KincludeRoom(private val opts: RoomOptions) {
         if (head()?.state?.member(me) != null) emptyList() else opts.secrets.hello,
     )
 
-    fun subscribe(listener: () -> Unit): () -> Unit {
+    override fun subscribe(listener: () -> Unit): () -> Unit {
         synchronized(listeners) { listeners += listener }
         return { synchronized(listeners) { listeners -= listener } }
     }
@@ -251,6 +280,7 @@ class KincludeRoom(private val opts: RoomOptions) {
         subs += t.subscribe(listOf(Filter.of(KIND_EPOCH_GRANT, d = roomId, p = device)), ::deliver)
         if (authoritySk != null) subs += t.subscribe(listOf(Filter.of(KIND_EPOCH_REQUEST, d = roomId, p = authority)), ::deliver)
         for (n in epochs.keys.toList()) if (n > 0) watchEpoch(n)
+        bellTimer = scope.launch { while (isActive) { delay(60_000); watchBells() } }
         ready.await()
         val head = head()
         if (authoritySk == null && (head == null || head.state.member(me) == null)) hello()
@@ -265,6 +295,8 @@ class KincludeRoom(private val opts: RoomOptions) {
 
     fun close() {
         closed = true
+        bellSub?.second?.invoke(); bellTimer?.cancel()
+        roster.close()
         subs.forEach { it() }
         mainSubs.values.forEach { it() }
         mainSubs.clear()
@@ -479,6 +511,9 @@ class KincludeRoom(private val opts: RoomOptions) {
         scope.launch {
             settleQueued = false
             try { settle() } catch (t: Throwable) { if (t is kotlinx.coroutines.CancellationException) throw t; System.err.println("kinclude: settle failed: $t") }
+            val keys = readingEpoch()
+            if (keys?.id != readingKeys?.id) { readingKeys = keys; roster.refresh() }
+            watchBells()
             opts.onChange?.invoke()
             synchronized(listeners) { listeners.toList() }.forEach { it() }
         }
@@ -741,14 +776,51 @@ class KincludeRoom(private val opts: RoomOptions) {
 
     // ------------------------------------------------------------ calls
 
-    fun callContext(): CallContext {
-        val cred = credential ?: error("the device has no credential yet")
-        val s = head()?.state
-        val epochSecret = s?.let { epochs[it.epoch] }
-        val reading = s != null && epochSecret != null && current >= s.epoch && me in s.readers
-        return CallContext(roomId, me, device, deviceSk, cred, opts.transport, opts.now,
-            if (reading) s!!.epoch to deriveEpoch(RoomEpoch(s.epoch, epochSecret!!)).key else null, s?.readers ?: emptyList())
+    private fun readingEpoch(): EpochKeys? {
+        val s = head()?.state ?: return null
+        val epochSecret = epochs[s.epoch] ?: return null
+        return if (current >= s.epoch && me in s.readers) deriveEpoch(RoomEpoch(s.epoch, epochSecret)) else null
     }
+
+    override fun callContext(): CallContext {
+        val cred = credential ?: error("the device has no credential yet")
+        val readers = head()?.state?.readers?.toSet() ?: emptySet()
+        return CallContext(roomId, me, device, deviceSk, cred, opts.transport, opts.now, readingEpoch(), { it in readers })
+    }
+
+    /** Everyone this room has removed: their call-server keys are dropped too. */
+    override fun removedPeople(): Set<String> = head()?.state?.removed?.toSet() ?: emptySet()
+
+    /** Ring, answer or end a call for everyone in the room, KithMoot phones included. */
+    override suspend fun ringBell(state: CallBellState, call: CallMembership): Unit = withContext(engine) {
+        val keys = readingEpoch() ?: return@withContext
+        val cred = credential ?: return@withContext
+        val e = encodeCallBellEvent(EncodeCallBellOptions(roomId, keys.key, deviceSk, state, call, now(), credential = cred))
+        opts.transport.publish(e)
+    }
+
+    private fun watchBells() {
+        val keys = readingEpoch()
+        if (keys == null) { bellSub?.second?.invoke(); bellSub = null; return }
+        val tags = callBellListenTags(keys.key, now())
+        val id = keys.id + tags.joinToString(",")
+        if (bellSub?.first == id) return
+        bellSub?.second?.invoke()
+        bellSub = id to opts.transport.subscribe(listOf(Filter(listOf(KIND_CALL_BELL), mapOf("d" to tags))), { e -> scope.launch { onBell(e) } })
+    }
+
+    private fun onBell(e: NostrEvent) {
+        val keys = readingEpoch() ?: return
+        if (!seen.add(e.id)) return
+        val bell = decodeCallBellEvent(e, roomId, keys.key, now()) ?: return
+        bells[e.id] = bell
+        if (bells.size > 64) bells.remove(bells.keys.first())
+        queueSettle()
+    }
+
+    override val madeHere: Boolean get() = authoritySk != null
+    override suspend fun recordCall(call: String, join: Boolean, video: Boolean) { postCall(call, join, video) }
+    override suspend fun recordedCall(): String? = view().call?.id
 
     suspend fun postCall(call: String, join: Boolean, video: Boolean) = withContext(engine) {
         val who = opts.name ?: "Someone"
@@ -789,6 +861,8 @@ class KincludeRoom(private val opts: RoomOptions) {
             all.size - visible.size, gated, props,
             receipts.filter { belongs(it.epoch, it.participant, it.sentAt) }.map { it.r },
             emergencies.toList(), openable, call, log,
+            ringFromBells(bells.values.toList(), me, now()) { d -> devices.entries.firstOrNull { d in it.value }?.key ?: roster.present().firstOrNull { it.entry.device == d }?.entry?.participant },
+            bells.values.map { it.call.id }.toSet(),
         )
     }
 }

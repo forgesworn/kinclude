@@ -310,7 +310,10 @@ private fun ThisPhone(graph: AppGraph, h: Household) {
         Text("Relays", fontWeight = FontWeight.SemiBold)
         OutlinedTextField(relays, { relays = it }, Modifier.fillMaxWidth(), textStyle = MaterialTheme.typography.bodySmall, keyboardOptions = Addresses)
         Text("Call servers", fontWeight = FontWeight.SemiBold)
-        Text("Starting calls needs a TURN server, your own or one a friend shares: without one, too many calls never connect. Put each server on its own line, with its username and password after the address. Without one you can still join calls others start.",
+        Text("Calls connect reliably only through a call server: your own, or one family or friends share. Kinclude has none of its own.",
+            style = MaterialTheme.typography.bodySmall)
+        CallServerPairing(graph)
+        Text("Or type in a TURN server: each on its own line, with its username and password after the address. Without any call server you can still join calls others start.",
             style = MaterialTheme.typography.bodySmall)
         OutlinedTextField(ice, { ice = it }, Modifier.fillMaxWidth(), textStyle = MaterialTheme.typography.bodySmall, keyboardOptions = Addresses)
         var relayOnly by remember { mutableStateOf(graph.relayOnly) }
@@ -335,4 +338,33 @@ private fun ThisPhone(graph: AppGraph, h: Household) {
         confirmButton = { TextButton({ forget = false; graph.forget() }) { Text("Forget") } },
         dismissButton = { TextButton({ forget = false }) { Text("Cancel") } },
     )
+}
+
+
+/** Pairing with a family's own call server (Spry on a node), from a link its owner made. */
+@Composable
+private fun CallServerPairing(graph: AppGraph) {
+    val scope = rememberCoroutineScope()
+    val pair = graph.spryPairing
+    var link by remember { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+    var problem by remember { mutableStateOf<String?>(null) }
+    if (pair != null) {
+        Text("Paired with ${java.net.URI(pair.endpoint).host}. Calls in rooms you made go through it, for everyone in them. In other rooms it carries your own calls, and you can share it from the room's people list.",
+            style = MaterialTheme.typography.bodySmall)
+        OutlinedButton({ busy = true; scope.launch { graph.unpairCallServer(); busy = false } }, enabled = !busy) { Text("Unpair") }
+    } else {
+        OutlinedTextField(link, { link = it; problem = null }, Modifier.fillMaxWidth(), label = { Text("Pairing link from your node") },
+            textStyle = MaterialTheme.typography.bodySmall, keyboardOptions = Addresses, singleLine = true)
+        OutlinedButton({
+            busy = true
+            scope.launch {
+                problem = try { graph.pairCallServer(link); link = ""; null }
+                    catch (e: IllegalArgumentException) { e.message }
+                    catch (e: app.kinclude.core.SpryException) { if (e.status == 403) "That link has been used or has expired. Make a new one on your node." else e.message }
+                busy = false
+            }
+        }, enabled = !busy && link.isNotBlank()) { Text("Pair") }
+    }
+    problem?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
 }

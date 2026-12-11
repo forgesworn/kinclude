@@ -18,7 +18,7 @@ import dev.forgesworn.kithmoot.protocol.RosterEntry
 import dev.forgesworn.kithmoot.protocol.decodeEpochGrant
 import dev.forgesworn.kithmoot.protocol.decodeInvitationUrl
 import dev.forgesworn.kithmoot.protocol.decodeRekeyEvent
-import dev.forgesworn.kithmoot.protocol.decodeRosterEvent
+import dev.forgesworn.kithmoot.protocol.EpochKeys
 import dev.forgesworn.kithmoot.protocol.deriveEpoch
 import dev.forgesworn.kithmoot.protocol.deriveRoom
 import dev.forgesworn.kithmoot.protocol.encodeEpochRequest
@@ -59,8 +59,6 @@ import kotlinx.serialization.json.longOrNull
 
 /** Where a KithMoot link points when Kinclude makes one: the KithMoot app opens these. */
 const val KITHMOOT_JOIN_BASE = "https://kithmoot.app/j/"
-const val ROSTER_EVERY_MS = 20_000L
-const val ROSTER_STALE_SECONDS = 100L
 private const val OWNERSHIP_MAX_SECONDS = 30L * 86_400
 private val HEX64 = Regex("^[0-9a-f]{64}$")
 
@@ -157,23 +155,6 @@ fun decodeKithMootChat(e: NostrEvent, roomId: String, stream: Stream, now: Long)
         raw["retracts"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotEmpty() && it.length <= 128 }) to raw
 }.getOrNull()
 
-/** Keeps this device on a KithMoot room's roster, as the KithMoot app expects of anyone it talks to. */
-class RosterPresence(
-    private val transport: RelayTransport,
-    private val participant: String,
-    private val device: String,
-    private val deviceSk: ByteArray,
-    private val credential: () -> NostrEvent?,
-    private val name: String?,
-    private val now: () -> Long,
-) {
-    suspend fun announce(epoch: Pair<String, ByteArray>, reply: Boolean = false, left: Boolean = false) {
-        val cred = credential() ?: return
-        val entry = RosterEntry(participant, device, cred, name = sanitiseName(name), updatedAt = now(), reply = reply, left = left)
-        transport.publish(encodeRosterEvent(entry, epoch.first, epoch.second, deviceSk))
-    }
-}
-
 @OptIn(ExperimentalCoroutinesApi::class)
 class KithMootRoom(
     private val transport: RelayTransport,
@@ -185,8 +166,8 @@ class KithMootRoom(
     private val onChange: (() -> Unit)? = null,
     private val rosterEveryMs: Long = ROSTER_EVERY_MS,
     private val requestEveryMs: Long = 5_000,
-) {
-    val roomId: String
+) : CallRoom {
+    override val roomId: String
     private val roomKey: ByteArray
     private val secret = secrets.secret.hexToBytes()
     val authority = secrets.authority
@@ -208,15 +189,15 @@ class KithMootRoom(
     private var lastRequest = 0L
     private class Held(var msg: RoomMessage, val ownedBy: String?)
     private val messages = LinkedHashMap<String, Held>()
-    private class Seen(val entry: RosterEntry, val ownedBy: String?, val at: Long)
-    private val roster = HashMap<String, Seen>()
     private val names = HashMap<String, String>()
     private val subs = ArrayList<() -> Unit>()
     private val chatSubs = HashMap<Int, () -> Unit>()
-    private var rosterSub: Pair<Int, () -> Unit>? = null
+    private var releaseRoster: (() -> Unit)? = null
+    @Volatile private var currentKeys: EpochKeys? = null
     private var heartbeat: Job? = null
     private var closed = false
-    private val presence: RosterPresence
+    /** Who is here, this phone included: KithMoot's roster. */
+    override val roster: RoomRoster
 
     init {
         val room = deriveRoom(secret)
@@ -227,7 +208,8 @@ class KithMootRoom(
         epochs[0] = secret
         for ((n, s) in secrets.epochs) if (n > 0) epochs[n] = s.hexToBytes()
         current = epochs.lastKey()
-        presence = RosterPresence(transport, identity.pubkey, device, deviceSk, { credential }, myName, now)
+        currentKeys = deriveEpoch(RoomEpoch(current, epochs.getValue(current)))
+        roster = RoomRoster(transport, identity.pubkey, device, deviceSk, { credential }, myName, roomId, { currentKeys }, now, rosterEveryMs, { changed() })
     }
 
     val me: String get() = identity.pubkey
@@ -239,41 +221,51 @@ class KithMootRoom(
         subs += transport.subscribe(listOf(Filter.of(KIND_ROOM_REKEY, d = roomId)), ::deliver)
         subs += transport.subscribe(listOf(Filter.of(KIND_EPOCH_GRANT, d = roomId, p = device)), ::deliver)
         for (n in epochs.keys.toList()) watchChat(n)
-        watchRoster()
+        releaseRoster = roster.hold()
         requestEpoch(force = true)
         heartbeat = scope.launch {
             while (isActive) {
                 delay(rosterEveryMs)
                 if (!reading) requestEpoch()
-                announce()
                 changed()
             }
         }
-        announce()
     }
 
     /** Says goodbye on the roster and stops; the phone forgets the room after this. */
     suspend fun leave() {
-        withContext(engine) { runCatching { epochKeys()?.let { presence.announce(it, left = true) } } }
+        roster.farewell()
         close()
     }
 
     fun close() {
         closed = true
         heartbeat?.cancel()
-        subs.forEach { it() }; chatSubs.values.forEach { it() }; rosterSub?.second?.invoke()
+        subs.forEach { it() }; chatSubs.values.forEach { it() }; releaseRoster?.invoke(); roster.close()
         scope.cancel()
     }
 
-    private fun changed() { onChange?.invoke() }
+    private val listeners = java.util.concurrent.CopyOnWriteArraySet<() -> Unit>()
+    private fun changed() { onChange?.invoke(); listeners.forEach { it() } }
+
+    override fun subscribe(listener: () -> Unit): () -> Unit { listeners += listener; return { listeners -= listener } }
+
+    /** Anyone the room has let in may be on its calls: KithMoot's own rule. */
+    override fun callContext(): CallContext {
+        val cred = credential ?: error("the device has no credential yet")
+        return CallContext(roomId, me, device, deviceSk, cred, transport, now, if (reading) currentKeys else null, { true })
+    }
+
+    override suspend fun ringBell(state: dev.forgesworn.kithmoot.protocol.CallBellState, call: dev.forgesworn.kithmoot.protocol.CallMembership) {
+        val keys = currentKeys ?: return
+        val cred = credential ?: return
+        transport.publish(dev.forgesworn.kithmoot.protocol.encodeCallBellEvent(
+            dev.forgesworn.kithmoot.protocol.EncodeCallBellOptions(roomId, keys.key, deviceSk, state, call, now(), credential = cred)))
+    }
     private fun deliver(e: NostrEvent) { scope.launch { onEvent(e) } }
 
-    private fun epochKeys(): Pair<String, ByteArray>? = epochs[current]?.let { s -> deriveEpoch(RoomEpoch(current, s)).let { it.id to it.key } }
-
-    private suspend fun announce(reply: Boolean = false) {
-        val keys = epochKeys() ?: return
-        runCatching { presence.announce(keys, reply = reply) }
-    }
+    /** The current epoch, for calls in this room. */
+    fun epochKeys(): EpochKeys? = currentKeys
 
     private fun watchChat(n: Int) {
         if (n in chatSubs) return
@@ -282,18 +274,10 @@ class KithMootRoom(
         chatSubs[n] = transport.subscribe(listOf(Filter.of(KIND_CHAT, d = id)), ::deliver)
     }
 
-    private fun watchRoster() {
-        if (rosterSub?.first == current) return
-        rosterSub?.second?.invoke()
-        val id = deriveEpoch(RoomEpoch(current, epochs.getValue(current))).id
-        rosterSub = current to transport.subscribe(listOf(Filter.of(KIND_ROSTER, d = id)), ::deliver)
-    }
-
     private suspend fun onEvent(e: NostrEvent) {
         if (closed || !seen.add(e.id)) return
         when (e.kind) {
             KIND_CHAT -> onChat(e)
-            KIND_ROSTER -> onRoster(e)
             KIND_ROOM_REKEY -> {
                 val epoch = peekRekeyEpoch(e, roomId, authority) ?: return
                 rekeys.getOrPut(epoch) { ArrayList() } += e
@@ -322,25 +306,13 @@ class KithMootRoom(
         }
     }
 
-    private suspend fun onRoster(e: NostrEvent) {
-        val keys = epochKeys() ?: return
-        val entry = decodeRosterEvent(e, keys.first, keys.second, now(), credentialRoomId = roomId) ?: return
-        if (entry.device == device) return
-        if (entry.left) { roster.remove(entry.device); return }
-        val arriving = roster[entry.device] == null
-        val owner = runCatching { Json.parseToJsonElement(Nip44.decrypt(e.content, keys.second)).jsonObject["owner"]?.jsonObject }.getOrNull()
-        roster[entry.device] = Seen(entry, verifyOwnership(owner, entry.participant, now()), now())
-        entry.name?.let { names[entry.participant] = it }
-        // Somebody new: answer, so they see this phone without waiting for its next beat.
-        if (arriving && !entry.reply) announce(reply = true)
-    }
-
     private fun adoptEpoch(n: Int, s: ByteArray) {
         if (n in epochs) return
         epochs[n] = s
         if (n > current) current = n
         watchChat(n)
-        watchRoster()
+        currentKeys = deriveEpoch(RoomEpoch(current, epochs.getValue(current)))
+        roster.refresh()
         advance()
     }
 
@@ -368,7 +340,7 @@ class KithMootRoom(
                 is EpochGrant.Current -> {
                     refused = false; reading = true
                     grant.secret?.let { adoptEpoch(grant.epoch, it) }
-                    announce()
+                    roster.refresh()
                 }
             }
             return
@@ -400,7 +372,9 @@ class KithMootRoom(
 
     suspend fun view(): KithMootView = withContext(engine) {
         val t = now()
-        val people = roster.values.filter { t - it.at <= ROSTER_STALE_SECONDS }.groupBy { it.entry.participant }.map { (pk, seen) ->
+        val present = roster.present()
+        for (p in present) p.entry.name?.let { names[p.entry.participant] = it }
+        val people = present.filter { t - it.at <= ROSTER_STALE_SECONDS }.groupBy { it.entry.participant }.map { (pk, seen) ->
             KithMootPerson(pk, names[pk], seen.any { it.entry.agent }, seen.firstNotNullOfOrNull { it.ownedBy })
         }
         KithMootView(roomId, name ?: "KithMoot room", me, reading, refused,

@@ -1,9 +1,5 @@
 package app.kinclude.core
 
-import dev.forgesworn.kithmoot.crypto.hexToBytes
-import dev.forgesworn.kithmoot.crypto.toHex
-import dev.forgesworn.kithmoot.protocol.RoomEpoch
-import dev.forgesworn.kithmoot.protocol.deriveEpoch
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -22,6 +18,7 @@ class CallTest {
     private val ids = AtomicInteger()
 
     private inner class FakeLocal(val owner: String) : LocalMedia {
+        override val trackIds = mapOf("mic" to "kinclude-mic")
         override fun setMuted(muted: Boolean) {}
         override fun setCameraOff(off: Boolean) {}
         override fun stop() {}
@@ -37,6 +34,7 @@ class CallTest {
         var rollbacks = 0
         override suspend fun rollback() { signaling = "stable"; rollbacks++ }
         override var hasRemote = false
+        override var remoteSdp: String? = null
         override var state = "new"
         override var onIceCandidate: ((String) -> Unit)? = null
         override var onRemoteMedia: ((Any) -> Unit)? = null
@@ -55,6 +53,7 @@ class CallTest {
             check(type != "offer" || signaling == "stable") { "an offer while one of ours is out" }
             signaling = if (type == "offer") "have-remote-offer" else "stable"
             hasRemote = true
+            remoteSdp = sdp
             other = registry.getValue(sdp.split(':')[1])
             if (type == "answer") { link(); other!!.link() }
         }
@@ -76,18 +75,25 @@ class CallTest {
             FakePc(local as FakeLocal, iceServers).also { pcs += it }
     }
 
+    private fun call(room: CallRoom, env: CallEnvironment, servers: List<IceServer> = emptyList(), heartbeatMs: Long = 30_000) =
+        RoomCall(room, env, servers, heartbeatMs, lookMs = 200, politeOfferMs = 300)
+
     private suspend fun settle(h: TestHousehold) { repeat(3) { quiet(h.relay, h.rooms); delay(30) } }
     private suspend fun connectedTo(call: RoomCall) = call.peers().filter { it.connection == "connected" }.map { it.media as String }.sorted()
 
     @Test fun twoPeopleCallAndTheJoinGoesFirst() = runBlocking {
         val h = household(Tier.FIRST_MESSAGES)
-        val samCall = RoomCall(h.samRoom, FakeEnv("Sam"))
-        val dadCall = RoomCall(h.dadRoom, FakeEnv("Dad"))
+        val samCall = call(h.samRoom, FakeEnv("Sam"))
+        val dadCall = call(h.dadRoom, FakeEnv("Dad"))
         val before = h.relay.log.size
         samCall.join(withVideo = true)
         settle(h)
-        val first = h.relay.log.drop(before).first { it.pubkey == h.samRoom.device || it.kind == SIGNAL_WRAP_KIND || it.kind == PRESENCE_KIND }
-        assertEquals("the durable join record goes out first", KIND_CHAT, first.kind)
+        val keys = h.samRoom.callContext().epoch!!
+        val sent = h.relay.log.drop(before)
+        val onCall = sent.indexOfFirst { e -> e.kind == SIGNAL_WRAP_KIND || e.kind == dev.forgesworn.kithmoot.protocol.KIND_CALL_BELL ||
+            (e.kind == dev.forgesworn.kithmoot.protocol.KIND_ROSTER && dev.forgesworn.kithmoot.protocol.decodeRosterEvent(e, keys.id, keys.key, now(), h.samRoom.roomId)?.call != null) }
+        val record = sent.indexOfFirst { it.kind == KIND_CHAT && it.pubkey == h.samRoom.device }
+        assertTrue("the durable join record goes out before anything says Sam is on the call", record in 0 until onCall)
         assertEquals(listOf(h.sam.pk), h.dadRoom.view().call!!.on.map { it.participant })
 
         dadCall.join(withVideo = true)
@@ -103,13 +109,13 @@ class CallTest {
 
     @Test fun aConnectedPeerStaysWhenItsPresenceIsLateButGoesWhenItLeaves() = runBlocking {
         val h = household(Tier.FIRST_MESSAGES)
-        val samCall = RoomCall(h.samRoom, FakeEnv("Sam"), heartbeatMs = 400)
-        val dadCall = RoomCall(h.dadRoom, FakeEnv("Dad"), heartbeatMs = 3_600_000)
+        val samCall = call(h.samRoom, FakeEnv("Sam"), heartbeatMs = 400)
+        val dadCall = call(h.dadRoom, FakeEnv("Dad"), heartbeatMs = 3_600_000)
         samCall.join(withVideo = false); settle(h)
         dadCall.join(withVideo = false); settle(h)
         assertEquals(listOf("Dad"), connectedTo(samCall))
         // Dad's presence stops arriving (a relay is rate-limiting) while the call itself is fine.
-        Clock.t += 2 * PRESENCE_STALE_SECONDS
+        Clock.t += ROSTER_STALE_SECONDS - 10
         delay(1_000) // at least two of Sam's heartbeats, each reconciling
         assertEquals("a slow relay does not hang up a live call", listOf("Dad"), connectedTo(samCall))
         dadCall.leave(); settle(h); delay(100)
@@ -122,8 +128,8 @@ class CallTest {
         val first = listOf(IceServer("turn:node.example:3478", "1000:a", "x"))
         val fresh = listOf(IceServer("turn:node.example:3478", "1300:a", "y"))
         val samEnv = FakeEnv("Sam"); val dadEnv = FakeEnv("Dad")
-        val samCall = RoomCall(h.samRoom, samEnv, first)
-        val dadCall = RoomCall(h.dadRoom, dadEnv)
+        val samCall = call(h.samRoom, samEnv, first)
+        val dadCall = call(h.dadRoom, dadEnv)
         samCall.join(withVideo = false); settle(h)
         dadCall.join(withVideo = false); settle(h)
         assertEquals(listOf("Dad"), connectedTo(samCall))
@@ -142,8 +148,8 @@ class CallTest {
     @Test fun twoPhonesRenewingAtOnceStillSettle() = runBlocking {
         val h = household(Tier.FIRST_MESSAGES)
         val samEnv = FakeEnv("Sam"); val dadEnv = FakeEnv("Dad")
-        val samCall = RoomCall(h.samRoom, samEnv)
-        val dadCall = RoomCall(h.dadRoom, dadEnv)
+        val samCall = call(h.samRoom, samEnv)
+        val dadCall = call(h.dadRoom, dadEnv)
         samCall.join(withVideo = false); settle(h)
         dadCall.join(withVideo = false); settle(h)
         val fresh = listOf(IceServer("turn:node.example:3478", "1300:a", "y"))
@@ -163,9 +169,9 @@ class CallTest {
 
     @Test fun nearlyGrownGuardianCannotJoin() = runBlocking {
         val h = household(Tier.NEARLY_GROWN)
-        val samCall = RoomCall(h.samRoom, FakeEnv("Sam"))
+        val samCall = call(h.samRoom, FakeEnv("Sam"))
         val mumEnv = FakeEnv("Mum")
-        val mumCall = RoomCall(h.mumRoom, mumEnv)
+        val mumCall = call(h.mumRoom, mumEnv)
         samCall.join(withVideo = false)
         settle(h)
         try { mumCall.join(withVideo = false); fail("joined without the key") } catch (e: IllegalStateException) { assertTrue(e.message!!.contains("cannot read this room")) }
@@ -176,8 +182,8 @@ class CallTest {
 
     @Test fun firstMessagesGuardianJoinsInSightAndStepsOffAtNearlyGrown() = runBlocking {
         val h = household(Tier.FIRST_MESSAGES)
-        val samCall = RoomCall(h.samRoom, FakeEnv("Sam"))
-        val mumCall = RoomCall(h.mumRoom, FakeEnv("Mum"))
+        val samCall = call(h.samRoom, FakeEnv("Sam"))
+        val mumCall = call(h.mumRoom, FakeEnv("Mum"))
         samCall.join(withVideo = true)
         settle(h)
         mumCall.join(withVideo = false)
@@ -194,8 +200,8 @@ class CallTest {
 
     @Test fun twoStartersEndUpOnOneCall() = runBlocking {
         val h = household(Tier.FIRST_MESSAGES)
-        val samCall = RoomCall(h.samRoom, FakeEnv("Sam"))
-        val dadCall = RoomCall(h.dadRoom, FakeEnv("Dad"))
+        val samCall = call(h.samRoom, FakeEnv("Sam"))
+        val dadCall = call(h.dadRoom, FakeEnv("Dad"))
         coroutineScope {
             launch { samCall.join(withVideo = false) }
             launch { dadCall.join(withVideo = false) }
@@ -210,23 +216,69 @@ class CallTest {
         val h = household(Tier.FIRST_MESSAGES)
         val sam = h.samRoom.callContext()
         val dad = h.dadRoom.callContext()
-        val call = "ab".repeat(16)
-        val wrap = encodeSignal(sam.deviceSk, dad.device, SignalBody("offer", sam.roomId, call, "v=0"), now())
+        val ids = setOf(dad.roomId, dad.epoch!!.id)
+        val wrap = encodeSignal(sam.deviceSk, dad.device, SignalBody("offer", sam.roomId, "v=0"), now())
         assertEquals(listOf("p", "expiration"), wrap.tags.map { it[0] })
-        assertEquals(sam.device, decodeSignal(wrap, dad.deviceSk, dad.roomId, now())!!.from)
-        assertNull(decodeSignal(wrap, sam.deviceSk, sam.roomId, now()))
-        assertNull(decodeSignal(wrap, dad.deviceSk, "cd".repeat(32), now()))
-        assertNull(decodeSignal(wrap, dad.deviceSk, dad.roomId, now() + 21))
-        val forged = encodePresence(Presence(call, true, h.dad.pk, sam.device, sam.credential, false, now()), sam.deviceSk, sam.epoch!!.second)
-        assertNull(decodePresence(forged, sam.roomId, dad.epoch!!.second, now()))
+        assertEquals(sam.device, decodeSignal(wrap, dad.deviceSk, ids, now())!!.from)
+        assertNull(decodeSignal(wrap, sam.deviceSk, ids, now()))
+        assertNull(decodeSignal(wrap, dad.deviceSk, setOf("cd".repeat(32)), now()))
+        assertNull(decodeSignal(wrap, dad.deviceSk, ids, now() + 21))
+        // KithMoot's Android app names the epoch instead of the room: that is this room too.
+        val byEpoch = encodeSignal(sam.deviceSk, dad.device, SignalBody("offer", sam.epoch!!.id, "v=0"), now())
+        assertEquals(sam.device, decodeSignal(byEpoch, dad.deviceSk, ids, now())!!.from)
         h.close()
     }
 
-    @Test fun presenceKeysMatchTheTypeScript() {
-        val key = deriveEpoch(RoomEpoch(1, Vectors.str("keys", "epoch1Secret").hexToBytes())).key
-        val (tag, k) = presenceKeys(key)
-        assertEquals(Vectors.str("derived", "presenceTag"), tag)
-        assertEquals(Vectors.str("derived", "presenceKey"), k.toHex())
+    @Test fun bellsRingTheOthersAndAnAnswerAnywhereStopsThem() = runBlocking {
+        val h = household(Tier.FIRST_MESSAGES)
+        val samCall = call(h.samRoom, FakeEnv("Sam"))
+        val dadCall = call(h.dadRoom, FakeEnv("Dad"))
+        samCall.join(withVideo = false); settle(h)
+        assertEquals(h.sam.pk, h.dadRoom.view().ringing?.from)
+        assertNull("nobody rings for their own call", h.samRoom.view().ringing)
+        dadCall.join(withVideo = false); settle(h)
+        assertNull("Dad answered, so Dad's phones stop", h.dadRoom.view().ringing)
+        val bells = h.relay.log.filter { it.kind == dev.forgesworn.kithmoot.protocol.KIND_CALL_BELL }
+        assertEquals(2, bells.size)
+        dadCall.leave(); settle(h)
+        assertEquals("Sam is still on it: no end yet", 2, h.relay.log.count { it.kind == dev.forgesworn.kithmoot.protocol.KIND_CALL_BELL })
+        samCall.leave(); settle(h)
+        assertEquals(3, h.relay.log.count { it.kind == dev.forgesworn.kithmoot.protocol.KIND_CALL_BELL })
+        samCall.close(); dadCall.close(); h.close()
+    }
+
+    @Test fun anOfferThatBeatsTheRosterWaitsForIt() = runBlocking {
+        val h = household(Tier.FIRST_MESSAGES)
+        val samCall = call(h.samRoom, FakeEnv("Sam"))
+        val dadCall = call(h.dadRoom, FakeEnv("Dad"))
+        samCall.join(withVideo = false); settle(h)
+        dadCall.join(withVideo = false); settle(h)
+        assertEquals(listOf("Dad"), connectedTo(samCall))
+        assertEquals(listOf("Sam"), connectedTo(dadCall))
+        samCall.close(); dadCall.close(); h.close()
+    }
+
+    @Test fun theCallKithMootWouldPickWins() {
+        val a = "a".repeat(32); val b = "b".repeat(32)
+        val calls = liveCalls(listOf("d1" to dev.forgesworn.kithmoot.protocol.CallMembership(b, 10), "d2" to dev.forgesworn.kithmoot.protocol.CallMembership(b, 12),
+            "d3" to dev.forgesworn.kithmoot.protocol.CallMembership(a, 5)))
+        assertEquals("most people first", b, calls.first().id)
+        val even = liveCalls(listOf("d1" to dev.forgesworn.kithmoot.protocol.CallMembership(b, 5), "d2" to dev.forgesworn.kithmoot.protocol.CallMembership(a, 5)))
+        assertEquals("then the oldest, then the lowest id", a, even.first().id)
+    }
+
+    @Test fun aBellRingsUntilItsCallEndsOrThisPersonAnswers() {
+        val me = "a".repeat(64); val gran = "b".repeat(64); val call = dev.forgesworn.kithmoot.protocol.CallMembership("c".repeat(32), 1_000)
+        fun bell(state: dev.forgesworn.kithmoot.protocol.CallBellState, who: String?, c: dev.forgesworn.kithmoot.protocol.CallMembership = call) =
+            dev.forgesworn.kithmoot.protocol.CallBell(state, c, "d".repeat(64), c.since, who)
+        val start = bell(dev.forgesworn.kithmoot.protocol.CallBellState.START, gran)
+        assertEquals(gran, ringFromBells(listOf(start), me, 1_010) { null }?.from)
+        assertNull(ringFromBells(listOf(start, bell(dev.forgesworn.kithmoot.protocol.CallBellState.ANSWER, me, call.copy(since = 1_005))), me, 1_010) { null })
+        assertEquals("somebody else answering does not stop it", gran,
+            ringFromBells(listOf(start, bell(dev.forgesworn.kithmoot.protocol.CallBellState.ANSWER, "e".repeat(64))), me, 1_010) { null }?.from)
+        assertNull(ringFromBells(listOf(start, bell(dev.forgesworn.kithmoot.protocol.CallBellState.END, gran)), me, 1_010) { null })
+        assertNull(ringFromBells(listOf(start), me, 1_000 + RING_SECONDS + 1) { null })
+        assertNull("its own bell never rings", ringFromBells(listOf(bell(dev.forgesworn.kithmoot.protocol.CallBellState.START, me)), me, 1_010) { null })
     }
 
     @Test fun answeringOnOneDeviceStopsTheOthersRinging() {

@@ -2,6 +2,7 @@ package app.kinclude.core
 
 import dev.forgesworn.kithmoot.crypto.hexToBytes
 import dev.forgesworn.kithmoot.protocol.RoomEpoch
+import dev.forgesworn.kithmoot.protocol.callBellTag
 import dev.forgesworn.kithmoot.protocol.deriveEpoch
 import dev.forgesworn.kithmoot.protocol.deriveRoom
 import org.junit.Assert.assertEquals
@@ -18,6 +19,9 @@ class WireVectorsTest {
         assertEquals(Vectors.str("room", "id"), room.roomId)
         assertEquals(Vectors.str("room", "lobby"), deriveChannel(room.roomId, room.roomKey, LOBBY_CHANNEL).id)
         assertEquals(Vectors.str("room", "epoch1"), deriveEpoch(RoomEpoch(1, Vectors.str("keys", "epoch1Secret").hexToBytes())).id)
+        // The TypeScript twin rings with the same call bell tags.
+        val epoch1 = deriveEpoch(RoomEpoch(1, Vectors.str("keys", "epoch1Secret").hexToBytes()))
+        assertEquals(Vectors.str("derived", "callBellTag"), callBellTag(epoch1.key, 1_800_000_000L))
     }
 
     @Test fun stateReadsFromItsAuthorityOnly() {

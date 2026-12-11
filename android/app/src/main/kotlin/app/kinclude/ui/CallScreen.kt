@@ -62,7 +62,7 @@ private data class Tile(val key: String, val name: String, val video: VideoTrack
 fun CallScreen(graph: AppGraph, roomId: String, back: () -> Unit) {
     val household by graph.household.collectAsStateWithLifecycle()
     val h = household ?: return
-    val room = h.rooms[roomId] ?: run { back(); return }
+    val room: app.kinclude.core.CallRoom = h.rooms[roomId] ?: h.kithmoot[roomId] ?: run { back(); return }
     val call = remember(roomId) { graph.callFor(room) }
     val scope = rememberCoroutineScope()
     val state = fromGraph(graph, roomId) {
@@ -75,6 +75,7 @@ fun CallScreen(graph: AppGraph, roomId: String, back: () -> Unit) {
     val (status, tiles, onCall) = state
     val startCall = rememberCall(graph, room, onStarted = {})
     LaunchedEffect(call.ended) { if (call.ended != null) back() }
+    androidx.compose.runtime.DisposableEffect(roomId) { val release = room.roster.hold(); onDispose { release() } }
 
     Box(Modifier.fillMaxSize().background(Brand.Room)) {
         if (status == RoomCall.Status.IDLE) {

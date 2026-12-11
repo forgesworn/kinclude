@@ -79,7 +79,7 @@ private fun Navigator(graph: AppGraph) {
         is Screen.Home -> HomeScreen(graph, s.tab, onTab = home, open = go)
         is Screen.Chat -> ChatScreen(graph, s.roomId, back = back, call = { go(Screen.Call(s.roomId)) })
         is Screen.Call -> CallScreen(graph, s.roomId, back = back)
-        is Screen.KithMoot -> KithMootChatScreen(graph, s.roomId, back = back)
+        is Screen.KithMoot -> KithMootChatScreen(graph, s.roomId, back = back, call = { go(Screen.Call(s.roomId)) })
     }
 }
 

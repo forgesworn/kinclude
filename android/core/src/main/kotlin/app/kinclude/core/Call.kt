@@ -1,15 +1,21 @@
 package app.kinclude.core
 
-import dev.forgesworn.kithmoot.crypto.Digests
 import dev.forgesworn.kithmoot.crypto.Entropy
 import dev.forgesworn.kithmoot.crypto.Nip44
 import dev.forgesworn.kithmoot.crypto.Schnorr
 import dev.forgesworn.kithmoot.crypto.hexToBytes
 import dev.forgesworn.kithmoot.crypto.toHex
-import dev.forgesworn.kithmoot.protocol.CredentialCheck
+import dev.forgesworn.kithmoot.protocol.CallBell
+import dev.forgesworn.kithmoot.protocol.CallBellState
+import dev.forgesworn.kithmoot.protocol.CallMembership
+import dev.forgesworn.kithmoot.protocol.EpochKeys
 import dev.forgesworn.kithmoot.protocol.Events
+import dev.forgesworn.kithmoot.protocol.KIND_ROOM_DESCRIPTOR
 import dev.forgesworn.kithmoot.protocol.NostrEvent
-import dev.forgesworn.kithmoot.protocol.verifyDeviceCredential
+import dev.forgesworn.kithmoot.protocol.SpryOffer
+import dev.forgesworn.kithmoot.protocol.TrackRef
+import dev.forgesworn.kithmoot.protocol.decodeSpryDescriptor
+import dev.forgesworn.kithmoot.protocol.encodeSpryDescriptor
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -21,38 +27,46 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
-import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import kotlin.math.abs
 
 /**
- * Voice and video calls: the Kotlin twin of `src/call-wire.ts` and
- * `src/call.ts` (protocol §8). WebRTC itself sits behind [CallEnvironment],
- * which the Android app implements over the WebRTC library; the rules are
- * here, where they are tested.
+ * Voice and video calls on KithMoot's call model (protocol §8), so a call
+ * crosses between Kinclude and KithMoot:
+ *
+ * - **Who is on a call** is the roster's `call` field ([RoomRoster]).
+ * - **Ringing** is KithMoot's call bells (kind 1464): `start`, `answer`, `end`.
+ * - **Signals** are KithMoot's call signalling profile 1: kind 20462 inside
+ *   21059, `roomId` the stable room id, or the epoch id for a device that
+ *   says it speaks profile 2, which is how KithMoot's Android app reads them.
+ * - **Negotiation** is "perfect negotiation": the lower device key is polite.
+ *
+ * Kinclude's own rules stay on top: the join is recorded in the room's
+ * history before anything else goes out, and in a family room a phone only
+ * connects to readers. WebRTC itself sits behind [CallEnvironment].
  */
 const val SIGNAL_KIND = 20462
 const val SIGNAL_WRAP_KIND = 21059
 const val SIGNAL_EXPIRY_SECONDS = 60L
 const val SIGNAL_STALE_SECONDS = 20L
-const val PRESENCE_KIND = 20481
-const val PRESENCE_STALE_SECONDS = 30L
-private const val PRESENCE_TAG_INFO = "kinclude/v1/call-presence-tag"
-private const val PRESENCE_KEY_INFO = "kinclude/v1/call-presence-key"
-private val CALL_ID = Regex("^[0-9a-f]{32}$")
+/** A device on a call whose roster has not shown it after this long is not waited for. */
+const val CALL_LOOK_MS = 2_500L
+/** The polite side offers too, if nothing came from the other in this time. */
+const val POLITE_OFFER_MS = 3_000L
+/** A bell answers a call that began no longer ago than this. */
+const val ANSWER_WINDOW_SECONDS = 120L
 
-data class SignalBody(val type: String, val roomId: String, val call: String, val sdp: String? = null, val candidate: String? = null)
+data class SignalBody(val type: String, val roomId: String, val sdp: String? = null, val candidate: String? = null)
 data class ReceivedSignal(val from: String, val id: String, val body: SignalBody)
 
-/** KithMoot call signalling profile 1, with Kinclude's `call` in the body. */
+/** KithMoot call signalling profile 1. */
 fun encodeSignal(deviceSk: ByteArray, recipient: String, body: SignalBody, now: Long): NostrEvent {
     val content = buildJsonObject {
-        put("type", body.type); put("roomId", body.roomId); put("call", body.call)
+        put("type", body.type); put("roomId", body.roomId)
         body.sdp?.let { put("sdp", it) }; body.candidate?.let { put("candidate", it) }
     }
     val inner = Events.sign(deviceSk, SIGNAL_KIND, now,
@@ -64,57 +78,33 @@ fun encodeSignal(deviceSk: ByteArray, recipient: String, body: SignalBody, now: 
     } finally { throwaway.fill(0) }
 }
 
-fun decodeSignal(wrap: NostrEvent, deviceSk: ByteArray, roomId: String, now: Long): ReceivedSignal? = runCatching {
+/** A signal for this device in this room, under either of its ids. Fields
+ *  this profile does not use (`seq`, `re`, `tier`) are ignored. */
+fun decodeSignal(wrap: NostrEvent, deviceSk: ByteArray, roomIds: Set<String>, now: Long): ReceivedSignal? = runCatching {
     if (wrap.kind != SIGNAL_WRAP_KIND || wrap.content.length > 131_072 || wrap.tags.size > 16) return null
     val me = Schnorr.publicKeyHex(deviceSk)
     if (wrap.tagValue("p") != me || !Events.verify(wrap)) return null
     val inner = NostrEvent.fromJson(Json.parseToJsonElement(Nip44.decrypt(wrap.content, Nip44.conversationKey(deviceSk, wrap.pubkey.hexToBytes()))))
     if (inner.kind != SIGNAL_KIND || !Events.verify(inner) || abs(inner.createdAt - now) > SIGNAL_STALE_SECONDS) return null
     if (inner.tagValue("p") != me) return null
-    val callIds = inner.tags.filter { it.firstOrNull() == "call-id" }
-    if (callIds.size > 1 || (callIds.size == 1 && callIds[0].getOrNull(1) != roomId)) return null
     val b = Json.parseToJsonElement(inner.content).jsonObject
     fun s(k: String) = b[k]?.jsonPrimitive?.contentOrNull
-    if (s("roomId") != roomId) return null
-    val call = s("call")?.takeIf { CALL_ID.matches(it) } ?: return null
+    val roomId = s("roomId")?.lowercase()?.takeIf { it in roomIds } ?: return null
+    val callIds = inner.tags.filter { it.firstOrNull() == "call-id" }
+    if (callIds.size > 1 || (callIds.size == 1 && callIds[0].getOrNull(1)?.lowercase() != roomId)) return null
     val type = s("type")?.takeIf { it == "offer" || it == "answer" || it == "ice" } ?: return null
     val sdp = s("sdp")?.takeIf { it.length <= 65_536 }
     val candidate = s("candidate")?.takeIf { it.length <= 4_096 }
     if (type != "ice" && sdp == null) return null
     if (type == "ice" && candidate == null) return null
-    ReceivedSignal(inner.pubkey, inner.id, SignalBody(type, roomId, call, sdp, candidate))
+    ReceivedSignal(inner.pubkey, inner.id, SignalBody(type, roomId, sdp, candidate))
 }.getOrNull()
 
-data class Presence(val call: String, val on: Boolean, val participant: String, val device: String, val credential: NostrEvent, val video: Boolean, val at: Long)
+/** The `o=` session id of a description: a new one means the other phone started afresh. */
+fun sdpSession(sdp: String?): String? = sdp?.lineSequence()?.firstOrNull { it.startsWith("o=") }?.split(' ')?.getOrNull(1)
 
-fun presenceKeys(epochKey: ByteArray): Pair<String, ByteArray> =
-    Digests.hkdfSha256(epochKey, null, PRESENCE_TAG_INFO.toByteArray(), 32).toHex() to Digests.hkdfSha256(epochKey, null, PRESENCE_KEY_INFO.toByteArray(), 32)
-
-fun encodePresence(p: Presence, deviceSk: ByteArray, epochKey: ByteArray): NostrEvent {
-    val (tag, key) = presenceKeys(epochKey)
-    val body = buildJsonObject {
-        put("call", p.call); put("state", if (p.on) "on" else "off"); put("participant", p.participant); put("device", p.device)
-        put("credential", p.credential.toJson()); put("video", p.video); put("at", p.at)
-    }
-    return Events.sign(deviceSk, PRESENCE_KIND, p.at, listOf(listOf("d", tag)), Nip44.encrypt(body.toString(), key))
-}
-
-fun decodePresence(e: NostrEvent, roomId: String, epochKey: ByteArray, now: Long): Presence? = runCatching {
-    val (tag, key) = presenceKeys(epochKey)
-    if (e.kind != PRESENCE_KIND || e.tagValue("d") != tag || !Events.verify(e)) return null
-    val p = Json.parseToJsonElement(Nip44.decrypt(e.content, key)).jsonObject
-    fun s(k: String) = p[k]?.jsonPrimitive?.contentOrNull
-    val call = s("call")?.takeIf { CALL_ID.matches(it) } ?: return null
-    val state = s("state")?.takeIf { it == "on" || it == "off" } ?: return null
-    val participant = s("participant")?.takeIf(::isPubkey) ?: return null
-    val video = p["video"]?.jsonPrimitive?.booleanOrNull ?: return null
-    val at = p["at"]?.jsonPrimitive?.longOrNull ?: return null
-    if (s("device") != e.pubkey || at != e.createdAt || abs(at - now) > PRESENCE_STALE_SECONDS) return null
-    val credential = NostrEvent.fromJson(p.getValue("credential"))
-    val check = verifyDeviceCredential(credential, roomId, e.createdAt)
-    if (check !is CredentialCheck.Valid || check.device != e.pubkey || check.participant != participant) return null
-    Presence(call, state == "on", participant, e.pubkey, credential, video, at)
-}.getOrNull()
+/** A call somebody rang for, and still rings. */
+data class Ring(val call: String, val from: String, val since: Long)
 
 /** How long after a call begins a phone still rings for it. */
 const val RING_SECONDS = 60L
@@ -130,6 +120,23 @@ fun shouldRing(call: CallNow?, me: String, reading: Boolean, onThisPhone: Boolea
     if (call.on.any { it.participant == me }) return false
     val others = call.on.filter { it.participant != me }
     return others.isNotEmpty() && now - others.minOf { it.at } <= RING_SECONDS
+}
+
+
+/**
+ * Whether a room's bells still ring here: somebody else's `start` within the
+ * last minute, with no `end`, and no `answer` from this person on any of
+ * their devices, in either app.
+ */
+fun ringFromBells(bells: List<CallBell>, me: String, now: Long, participantOf: (String) -> String?): Ring? {
+    fun who(b: CallBell) = b.participant ?: participantOf(b.device)
+    return bells.groupBy { it.call.id }.mapNotNull { (id, list) ->
+        if (list.any { it.state == CallBellState.END }) return@mapNotNull null
+        if (list.any { it.state == CallBellState.ANSWER && who(it) == me }) return@mapNotNull null
+        val start = list.filter { it.state == CallBellState.START }.mapNotNull { b -> who(b)?.takeIf { it != me }?.let { b to it } }
+            .minByOrNull { it.first.call.since } ?: return@mapNotNull null
+        Ring(id, start.second, start.first.call.since).takeIf { now - it.since <= RING_SECONDS }
+    }.maxByOrNull { it.since }
 }
 
 // ---------------------------------------------------------------- the call
@@ -161,9 +168,13 @@ interface PeerConnectionPort {
     fun restartIce() {}
     /** Drop an offer of our own that crossed one from the other phone. */
     suspend fun rollback() {}
+    /** The other phone's description, as last set. */
+    val remoteSdp: String? get() = null
 }
 
 interface LocalMedia {
+    /** The id of each track this phone sends, by KithMoot role: `mic`, `camera`. */
+    val trackIds: Map<String, String> get() = emptyMap()
     fun setMuted(muted: Boolean)
     fun setCameraOff(off: Boolean)
     fun stop()
@@ -174,20 +185,47 @@ interface CallEnvironment {
     fun createPeerConnection(iceServers: List<IceServer>, local: LocalMedia): PeerConnectionPort
 }
 
+/** What a call needs from its room: a family room or a KithMoot room. */
+interface CallRoom {
+    val roomId: String
+    val roster: RoomRoster
+    fun callContext(): CallContext
+    fun subscribe(listener: () -> Unit): () -> Unit
+    /** Write a join or a leave into the room's history, acknowledged. */
+    suspend fun recordCall(call: String, join: Boolean, video: Boolean) {}
+    /** The call the room's history says is on, if any. */
+    suspend fun recordedCall(): String? = null
+    suspend fun ringBell(state: CallBellState, call: CallMembership)
+    fun removedPeople(): Set<String> = emptySet()
+    /** Whether this phone made the room, so shares its call server here without asking. */
+    val madeHere: Boolean get() = false
+}
+
 data class CallPeer(val device: String, val participant: String, val video: Boolean, val connection: String, val media: Any?)
+data class OnCall(val participant: String, val device: String, val video: Boolean)
+
+/** A call as the roster shows it: how many are on it, since when. */
+data class LiveCall(val id: String, val devices: Int, val since: Long)
+
+/** The room's calls in KithMoot's order: most on it, then oldest, then lowest id. */
+fun liveCalls(entries: List<Pair<String, CallMembership>>): List<LiveCall> =
+    entries.groupBy { it.second.id }.map { (id, l) -> LiveCall(id, l.map { it.first }.distinct().size, l.minOf { it.second.since }) }
+        .sortedWith(compareByDescending<LiveCall> { it.devices }.thenBy { it.since }.thenBy { it.id })
 
 /**
- * A mesh call in a room, with the three rules of protocol §8: the join is
- * recorded first, a phone only connects to people it shows on the call,
- * and the call follows the room's key set.
+ * A mesh call in a room. The join is recorded first; a phone connects only to
+ * devices the roster shows on its call and the room admits; the call follows
+ * the room's key set; two calls started at once become one.
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class RoomCall(
-    private val room: KincludeRoom,
+    private val room: CallRoom,
     private val env: CallEnvironment,
     iceServers: List<IceServer> = emptyList(),
-    private val heartbeatMs: Long = 10_000,
+    private val heartbeatMs: Long = 30_000,
     private val onChange: (() -> Unit)? = null,
+    private val lookMs: Long = CALL_LOOK_MS,
+    private val politeOfferMs: Long = POLITE_OFFER_MS,
 ) {
     enum class Status { IDLE, JOINING, ON }
 
@@ -197,23 +235,29 @@ class RoomCall(
     @Volatile var muted = false; private set
     @Volatile var cameraOff = false; private set
     @Volatile var ended: String? = null
+    /** A family's call server for this room, when this phone has one or a member shared one. */
+    @Volatile var spry: RoomSpry? = null
     private var local: LocalMedia? = null
+    private var since = 0L
+    private val typed: List<IceServer> = iceServers
     @Volatile private var iceServers: List<IceServer> = iceServers
 
     private val engine = Dispatchers.Default.limitedParallelism(1)
     private val scope = CoroutineScope(SupervisorJob() + engine)
-    private val present = LinkedHashMap<String, Presence>()
-    private class Peer(val device: String, val participant: String, val pc: PeerConnectionPort) {
+    private class Peer(val device: String, val participant: String, var pc: PeerConnectionPort) {
         var media: Any? = null; var offered = false; val pendingIce = ArrayList<String>()
+        var offerIn: String? = null; var answerOut: String? = null; var offerOut: String? = null
+        var resend: Job? = null; var politeWait: Job? = null
     }
     private val peers = LinkedHashMap<String, Peer>()
-    private val pendingOffers = HashMap<String, SignalBody>()
+    private val pendingOffers = HashMap<String, Pair<SignalBody, Long>>()
     private val seenSignals = HashSet<String>()
-    private var watchingEpoch: Int? = null
-    private var unwatchPresence: (() -> Unit)? = null
     private var unwatchSignals: (() -> Unit)? = null
     private var unwatchRoom: (() -> Unit)? = null
+    private var descriptors: Pair<String, () -> Unit>? = null
+    private var releaseRoster: (() -> Unit)? = null
     private var heartbeat: Job? = null
+    private var rosterDevices: Set<String> = emptySet()
 
     private fun ctx() = room.callContext()
     private fun changed() { onChange?.invoke() }
@@ -221,184 +265,239 @@ class RoomCall(
     fun watch() {
         scope.launch {
             if (unwatchRoom == null) unwatchRoom = room.subscribe { scope.launch { onRoomChange() } }
-            watchPresence()
+            watchDescriptors()
         }
     }
 
-    private fun watchPresence() {
-        val c = ctx()
-        val epoch = c.epoch
-        if (epoch == null) { unwatchPresence?.invoke(); unwatchPresence = null; watchingEpoch = null; present.clear(); return }
-        if (watchingEpoch == epoch.first) return
-        unwatchPresence?.invoke()
-        present.clear()
-        watchingEpoch = epoch.first
-        unwatchPresence = c.transport.subscribe(listOf(Filter.of(PRESENCE_KIND, d = presenceKeys(epoch.second).first)), { e -> scope.launch { onPresence(e) } })
+    /** Another member's call server, from the room's descriptors (kind 20465). */
+    private fun watchDescriptors() {
+        val e = runCatching { ctx().epoch }.getOrNull()
+        if (e == null) { descriptors?.second?.invoke(); descriptors = null; return }
+        if (descriptors?.first == e.id) return
+        descriptors?.second?.invoke()
+        descriptors = e.id to ctx().transport.subscribe(listOf(Filter.of(KIND_ROOM_DESCRIPTOR, d = e.id)), { ev -> scope.launch { onDescriptor(ev) } })
     }
 
-    private suspend fun onPresence(e: NostrEvent) {
+    private fun onDescriptor(ev: NostrEvent) {
+        val c = ctx(); val e = c.epoch ?: return
+        if (ev.pubkey == c.device) return
+        val d = decodeSpryDescriptor(ev, e, c.roomId, c.now(), null) ?: return
+        if (!c.admits(d.participant)) return
+        spry?.onSharedOffer(d.offer)
+    }
+
+    /** Put this phone's call server in the room, for the others to use. */
+    suspend fun publishOffer(offer: SpryOffer) = withContext(engine) {
+        val c = ctx(); val e = c.epoch ?: return@withContext
+        c.transport.publish(encodeSpryDescriptor(offer, e, c.me, c.credential, c.deviceSk, c.now()))
+    }
+
+    /** The devices on calls here now, as the roster shows them, admitted only. */
+    private fun onCalls(): List<Present> {
         val c = ctx()
-        val epoch = c.epoch ?: return
-        val p = decodePresence(e, c.roomId, epoch.second, c.now()) ?: return
-        if (p.device == c.device) return
-        val held = present[p.device]
-        if (held != null && held.at > p.at) return
-        val arriving = held == null || !held.on || held.call != p.call
-        present[p.device] = p
+        return room.roster.present().filter { it.entry.call != null && c.admits(it.entry.participant) }
+    }
+
+    suspend fun onCall(): List<OnCall> = withContext(engine) {
         val mine = id
-        if (status == Status.ON && mine != null) {
-            if (p.on && p.call < mine && p.participant in c.readers) { switchTo(p.call); return }
-            // Somebody new, on this call or on another one started at the same
-            // moment: say where we are at once, rather than at the next beat,
-            // so the two calls merge into the lower id without waiting.
-            if (arriving && p.on) announce()
-        }
-        reconcile()
-        changed()
-    }
-
-    suspend fun onCall(): List<Presence> = withContext(engine) {
-        val c = ctx()
-        present.values.filter { it.on && c.now() - it.at <= PRESENCE_STALE_SECONDS && it.participant in c.readers }
+        val live = onCalls()
+        val which = mine ?: liveCalls(live.map { it.entry.device to it.entry.call!! }).firstOrNull()?.id
+        live.filter { it.entry.call?.id == which }.map { OnCall(it.entry.participant, it.entry.device, it.entry.tracks.any { t -> t.role == "camera" }) }
     }
 
     suspend fun peers(): List<CallPeer> = withContext(engine) {
-        peers.values.map { CallPeer(it.device, it.participant, present[it.device]?.video ?: false, it.pc.state, it.media) }
+        val present = room.roster.present().associateBy { it.entry.device }
+        peers.values.map { CallPeer(it.device, it.participant, present[it.device]?.entry?.tracks?.any { t -> t.role == "camera" } ?: false, it.pc.state, it.media) }
+    }
+
+    private fun tracks(): List<TrackRef> {
+        val l = local ?: return emptyList()
+        return listOfNotNull(
+            l.trackIds["mic"]?.let { TrackRef(it, "mic", muted = if (muted) true else null) },
+            l.trackIds["camera"]?.takeIf { video }?.let { TrackRef(it, "camera") },
+        )
     }
 
     /** Join, or start, the room's call. The join is recorded, and the relay
-     *  has acknowledged it, before presence, signals or media go anywhere. */
+     *  has acknowledged it, before the roster, bells, signals or media go anywhere. */
     suspend fun join(withVideo: Boolean) = withContext(engine) {
         if (status != Status.IDLE) return@withContext
         if (ctx().epoch == null) throw IllegalStateException("You cannot join this call: you cannot read this room at the moment.")
         if (unwatchRoom == null) unwatchRoom = room.subscribe { scope.launch { onRoomChange() } }
-        watchPresence()
+        watchDescriptors()
         status = Status.JOINING; ended = null; changed()
+        val fresh = !room.roster.held()
+        releaseRoster = room.roster.hold()
         try {
+            // A call server another member shared arrives in the room's descriptors: give it a moment.
+            spry?.let { s -> val until = System.currentTimeMillis() + lookMs; while (!s.available() && System.currentTimeMillis() < until) delay(100) }
+            iceServers = typed + (spry?.let { runCatching { it.prepare() }.getOrDefault(emptyList()) } ?: emptyList())
             local = env.startLocal(withVideo)
             video = withVideo
-            val c = ctx()
-            val live = present.values.filter { it.on && c.now() - it.at <= PRESENCE_STALE_SECONDS && it.participant in c.readers }.map { it.call }.minOrNull()
-            id = live ?: room.view().call?.id ?: Entropy.bytes(16).toHex()
-            room.postCall(id!!, join = true, video = withVideo)
+            // A roster only just held has not heard anyone yet: give it a moment.
+            if (fresh) { val until = System.currentTimeMillis() + lookMs; while (onCalls().isEmpty() && System.currentTimeMillis() < until) delay(100) }
+            val live = liveCalls(onCalls().map { it.entry.device to it.entry.call!! })
+            id = live.firstOrNull()?.id ?: room.recordedCall() ?: Entropy.bytes(16).toHex()
+            since = ctx().now()
+            room.recordCall(id!!, join = true, video = withVideo)
         } catch (t: Throwable) {
-            local?.stop(); local = null; status = Status.IDLE; id = null; changed(); throw t
+            local?.stop(); local = null; status = Status.IDLE; id = null; releaseRoster?.invoke(); releaseRoster = null; changed(); throw t
         }
         status = Status.ON
         val c = ctx()
         unwatchSignals = c.transport.subscribe(listOf(Filter.of(SIGNAL_WRAP_KIND, p = c.device)), { e -> scope.launch { onSignal(e) } })
-        announce()
-        heartbeat = scope.launch { while (isActive) { delay(heartbeatMs); announce(); reconcile(); changed() } }
+        room.roster.set(CallMembership(id!!, since), tracks())
+        bell(joining = true)
+        heartbeat = scope.launch { while (isActive) { delay(heartbeatMs); beat() } }
         reconcile()
         changed()
+    }
+
+    private suspend fun beat() {
+        spry?.let { s -> runCatching { s.renew() }.getOrNull()?.let { fresh -> applyIceServers(typed + fresh) } }
+        reconcile(); changed()
+    }
+
+    /** `start` for a call nobody else here carries, `answer` for one that began in the last two minutes, `end` for the last one out. */
+    private suspend fun bell(joining: Boolean) {
+        val call = id ?: return
+        val others = onCalls().filter { it.entry.call?.id == call }
+        val state = when {
+            joining && others.isEmpty() -> CallBellState.START
+            joining && ctx().now() - others.minOf { it.entry.call!!.since } <= ANSWER_WINDOW_SECONDS -> CallBellState.ANSWER
+            !joining && others.isEmpty() -> CallBellState.END
+            else -> return
+        }
+        runCatching { room.ringBell(state, CallMembership(call, since)) }
     }
 
     private suspend fun switchTo(call: String) {
-        val mine = id ?: return
-        if (status != Status.ON || call >= mine) return
-        peers.values.forEach { it.pc.close() }
+        if (status != Status.ON || call == id) return
+        peers.values.forEach { close(it) }
         peers.clear()
         id = call
-        room.postCall(call, join = true, video = video)
-        announce()
+        room.recordCall(call, join = true, video = video)
+        room.roster.set(CallMembership(call, since), tracks())
         reconcile()
         changed()
     }
 
-    private suspend fun announce(on: Boolean = true) {
-        val c = ctx()
-        val epoch = c.epoch ?: return
-        val call = id ?: return
-        c.transport.publish(encodePresence(Presence(call, on, c.me, c.device, c.credential, video && !cameraOff, c.now()), c.deviceSk, epoch.second))
-    }
-
-    /**
-     * A peer whose media is still flowing stays, even when its presence is late:
-     * presence travels over public relays that rate-limit and drop, and hanging
-     * up on someone mid-sentence because a relay was slow is worse than waiting.
-     * It still goes the moment it says it has left, stops being able to read the
-     * room, moves to another call, or its connection fails.
-     */
-    private fun stillTalking(device: String): Boolean {
-        val c = ctx()
-        val p = present[device] ?: return false
-        return status == Status.ON && c.epoch != null && p.on && p.call == id && p.participant in c.readers &&
-            peers[device]?.pc?.state == "connected"
-    }
-
-    private fun allowed(): Map<String, Presence> {
-        val c = ctx()
+    private fun allowed(): Map<String, Present> {
         val call = id
-        if (status != Status.ON || call == null || c.epoch == null) return emptyMap()
-        return present.filterValues { it.on && it.call == call && c.now() - it.at <= PRESENCE_STALE_SECONDS && it.participant in c.readers }
+        if (status != Status.ON || call == null || ctx().epoch == null) return emptyMap()
+        return onCalls().filter { it.entry.call?.id == call }.associateBy { it.entry.device }
     }
 
-    private fun reconcile() {
+    private fun close(peer: Peer) { peer.resend?.cancel(); peer.politeWait?.cancel(); peer.pc.close() }
+
+    private suspend fun reconcile() {
+        if (status == Status.ON) {
+            // Two calls started at once: everyone moves to the one KithMoot would pick.
+            val top = liveCalls(onCalls().map { it.entry.device to it.entry.call!! } + (ctx().device to CallMembership(id!!, since))).first()
+            if (top.id != id) { switchTo(top.id); return }
+        }
         val ok = allowed()
-        peers.keys.filter { it !in ok && !stillTalking(it) }.forEach { peers.remove(it)?.pc?.close() }
+        peers.keys.filter { it !in ok }.forEach { peers.remove(it)?.let(::close) }
         if (status != Status.ON) return
         val me = ctx().device
+        val t = ctx().now()
+        pendingOffers.entries.removeAll { t - it.value.second > SIGNAL_STALE_SECONDS }
         for ((device, p) in ok) {
             if (device in peers) continue
-            val peer = makePeer(device, p.participant)
-            if (me < device) scope.launch { offer(peer) }
-            pendingOffers.remove(device)?.let { body -> scope.launch { answer(peer, body) } }
+            val peer = makePeer(device, p.entry.participant)
+            val waiting = pendingOffers.remove(device)
+            if (waiting != null) { scope.launch { onOffer(peer, waiting.first.sdp!!) }; continue }
+            if (me > device) scope.launch { offer(peer) }
+            else peer.politeWait = scope.launch { delay(politeOfferMs); if (!peer.pc.hasRemote && !peer.offered) offer(peer) }
         }
     }
 
     private fun makePeer(device: String, participant: String): Peer {
-        val pc = env.createPeerConnection(iceServers, local!!)
-        val peer = Peer(device, participant, pc)
-        pc.onIceCandidate = { json -> scope.launch { send(device, "ice", candidate = json) } }
-        pc.onRemoteMedia = { m -> peer.media = m; changed() }
-        pc.onStateChange = { changed() }
+        val peer = Peer(device, participant, env.createPeerConnection(iceServers, local!!))
+        wire(peer)
         peers[device] = peer
         return peer
     }
 
-    /**
-     * New call servers, for example a fresh login from a shared server
-     * before the old one runs out. Every live connection takes them and
-     * restarts ICE, so a call through a server outlasts any one login.
-     */
-    suspend fun updateIceServers(servers: List<IceServer>) = withContext(engine) {
+    private fun wire(peer: Peer) {
+        peer.pc.onIceCandidate = { json -> scope.launch { send(peer.device, "ice", candidate = json) } }
+        peer.pc.onRemoteMedia = { m -> peer.media = m; changed() }
+        peer.pc.onStateChange = { changed() }
+    }
+
+    /** New call servers, for example a fresh login before the old one runs
+     *  out. Every live connection takes them and restarts ICE. */
+    suspend fun updateIceServers(servers: List<IceServer>) = withContext(engine) { applyIceServers(servers) }
+
+    private suspend fun applyIceServers(servers: List<IceServer>) {
         iceServers = servers
         for (peer in peers.values.toList()) {
             peer.pc.setIceServers(servers)
-            if (peer.pc.hasRemote) runCatching { restart(peer) }
+            if (peer.pc.hasRemote && peer.pc.signaling == "stable") runCatching {
+                peer.pc.restartIce()
+                sendOffer(peer, peer.pc.createOffer())
+            }
         }
     }
 
-    private suspend fun restart(peer: Peer) {
-        // Mid-negotiation, the answer still to come settles it; the next
-        // login renewal restarts again.
-        if (peer.pc.signaling != "stable") return
-        peer.pc.restartIce()
-        val sdp = peer.pc.createOffer()
-        peer.pc.setLocal("offer", sdp)
-        send(peer.device, "offer", sdp = sdp)
+    /** The other side's id for this room: the stable id, or the epoch id for a
+     *  device that speaks profile 2 (KithMoot's Android app reads that one). */
+    private fun signalRoom(device: String): String {
+        val c = ctx()
+        val entry = room.roster.present().firstOrNull { it.entry.device == device }?.entry
+        return if (entry?.callProfile == 2) c.epoch?.id ?: c.roomId else c.roomId
     }
 
     private suspend fun send(device: String, type: String, sdp: String? = null, candidate: String? = null) {
         val c = ctx()
-        val call = id ?: return
-        c.transport.publish(encodeSignal(c.deviceSk, device, SignalBody(type, c.roomId, call, sdp, candidate), c.now()))
+        c.transport.publish(encodeSignal(c.deviceSk, device, SignalBody(type, signalRoom(device), sdp, candidate), c.now()))
     }
 
     private suspend fun offer(peer: Peer) {
         if (peer.offered) return
         peer.offered = true
-        val sdp = peer.pc.createOffer()
-        peer.pc.setLocal("offer", sdp)
-        send(peer.device, "offer", sdp = sdp)
+        sendOffer(peer, peer.pc.createOffer())
     }
 
-    private suspend fun answer(peer: Peer, body: SignalBody) {
-        peer.pc.setRemote("offer", body.sdp!!)
+    /** Send an offer, and again at 1, 2, 4 and 8 seconds, then every 8, until it is answered. */
+    private suspend fun sendOffer(peer: Peer, sdp: String) {
+        peer.pc.setLocal("offer", sdp)
+        peer.offerOut = sdp
+        send(peer.device, "offer", sdp = sdp)
+        peer.resend?.cancel()
+        peer.resend = scope.launch {
+            var wait = 1_000L
+            repeat(16) {
+                delay(wait); wait = minOf(wait * 2, 8_000L)
+                if (peer.pc.signaling != "have-local-offer" || peer.offerOut != sdp || peers[peer.device] !== peer) return@launch
+                send(peer.device, "offer", sdp = sdp)
+            }
+        }
+    }
+
+    private suspend fun onOffer(start: Peer, sdp: String) {
+        var peer = start
+        // The same offer again: the answer was lost; send it again.
+        if (sdp == peer.offerIn && peer.answerOut != null) { send(peer.device, "answer", sdp = peer.answerOut); return }
+        // A new session from the other phone: it started afresh, so does this one.
+        val before = sdpSession(peer.pc.remoteSdp)
+        if (before != null && before != sdpSession(sdp)) {
+            close(peer)
+            peer = Peer(peer.device, peer.participant, env.createPeerConnection(iceServers, local!!)).also { wire(it); peers[it.device] = it }
+        }
+        if (peer.pc.signaling == "have-local-offer") {
+            // Offers crossed: the lower device is polite and gives way; the other keeps its own.
+            if (ctx().device > peer.device) return
+            peer.pc.rollback()
+            peer.resend?.cancel()
+        }
+        peer.politeWait?.cancel()
+        peer.pc.setRemote("offer", sdp)
         flushIce(peer)
-        val sdp = peer.pc.createAnswer()
-        peer.pc.setLocal("answer", sdp)
-        send(peer.device, "answer", sdp = sdp)
+        val answer = peer.pc.createAnswer()
+        peer.pc.setLocal("answer", answer)
+        peer.offerIn = sdp; peer.answerOut = answer
+        send(peer.device, "answer", sdp = answer)
     }
 
     private suspend fun flushIce(peer: Peer) {
@@ -408,28 +507,23 @@ class RoomCall(
 
     private suspend fun onSignal(e: NostrEvent) {
         val c = ctx()
-        val s = decodeSignal(e, c.deviceSk, c.roomId, c.now()) ?: return
-        if (!seenSignals.add(s.id) || s.body.call != id) return
+        val ids = setOfNotNull(c.roomId, c.epoch?.id)
+        val s = decodeSignal(e, c.deviceSk, ids, c.now()) ?: return
+        if (!seenSignals.add(s.id)) return
         val peer = peers[s.from]
         if (peer == null) {
-            // An offer can beat its sender's presence; keep it until the
-            // presence says who it is from. Never answer blind.
-            if (s.body.type == "offer") pendingOffers[s.from] = s.body
+            // An offer can beat its sender's roster entry; keep it until the
+            // roster says who it is from. Never answer blind.
+            if (s.body.type == "offer") pendingOffers[s.from] = s.body to c.now()
             return
         }
         runCatching {
             when (s.body.type) {
-                "offer" -> {
-                    // Offers crossed (both phones restarting at once): the
-                    // phone that offered first in the call keeps its own,
-                    // the other gives way and answers.
-                    if (peer.pc.signaling == "have-local-offer") {
-                        if (c.device < s.from) return@runCatching
-                        peer.pc.rollback()
-                    }
-                    answer(peer, s.body)
+                "offer" -> onOffer(peer, s.body.sdp!!)
+                "answer" -> if (peer.pc.signaling == "have-local-offer") {
+                    peer.resend?.cancel()
+                    peer.pc.setRemote("answer", s.body.sdp!!); flushIce(peer)
                 }
-                "answer" -> { peer.pc.setRemote("answer", s.body.sdp!!); flushIce(peer) }
                 "ice" -> if (peer.pc.hasRemote) peer.pc.addIceCandidate(s.body.candidate!!) else peer.pendingIce += s.body.candidate!!
             }
         }
@@ -438,15 +532,26 @@ class RoomCall(
 
     private suspend fun onRoomChange() {
         if (status != Status.IDLE && ctx().epoch == null) { leaveNow("You can no longer read this room, so you left its call."); return }
-        val before = watchingEpoch
-        watchPresence()
-        if (status == Status.ON && before != watchingEpoch) announce()
+        watchDescriptors()
+        val devices = room.roster.present().map { it.entry.device }.toSet()
+        if (devices != rosterDevices) { rosterDevices = devices; spry?.let { s -> scope.launch { runCatching { s.maintain() } } } }
         reconcile()
         changed()
     }
 
-    suspend fun setMuted(value: Boolean) = withContext(engine) { muted = value; local?.setMuted(value); changed() }
-    suspend fun setCameraOff(value: Boolean) = withContext(engine) { cameraOff = value; local?.setCameraOff(value); announce(); changed() }
+    /** The rows a call server registers and vouches for: everyone present, this phone too. */
+    fun spryRoster(): List<SpryRosterRow> {
+        val c = ctx()
+        return room.roster.present().map { SpryRosterRow(it.entry.participant, it.entry.device, it.entry.spryKey, it.entry.agent) } +
+            SpryRosterRow(c.me, c.device, room.roster.spryKey, false)
+    }
+
+    suspend fun setMuted(value: Boolean) = withContext(engine) {
+        muted = value; local?.setMuted(value)
+        if (status == Status.ON) room.roster.set(CallMembership(id!!, since), tracks())
+        changed()
+    }
+    suspend fun setCameraOff(value: Boolean) = withContext(engine) { cameraOff = value; local?.setCameraOff(value); changed() }
 
     suspend fun leave(reason: String? = null) = withContext(engine) { leaveNow(reason) }
 
@@ -455,7 +560,7 @@ class RoomCall(
         val call = id
         heartbeat?.cancel(); heartbeat = null
         unwatchSignals?.invoke(); unwatchSignals = null
-        peers.values.forEach { it.pc.close() }
+        peers.values.forEach { close(it) }
         peers.clear(); pendingOffers.clear()
         local?.stop(); local = null
         val wasOn = status == Status.ON
@@ -463,15 +568,17 @@ class RoomCall(
         ended = reason
         changed()
         if (wasOn && call != null) {
-            runCatching { announce(on = false) }
-            if (ctx().epoch != null) runCatching { room.postCall(call, join = false, video = video) }
+            runCatching { room.roster.set(null, emptyList()) }
+            runCatching { bell(joining = false) }
+            if (ctx().epoch != null) runCatching { room.recordCall(call, join = false, video = video) }
         }
+        releaseRoster?.invoke(); releaseRoster = null
         id = null
     }
 
     suspend fun close() {
         leave()
-        withContext(engine) { unwatchPresence?.invoke(); unwatchRoom?.invoke(); unwatchPresence = null; unwatchRoom = null; watchingEpoch = null }
+        withContext(engine) { unwatchRoom?.invoke(); unwatchRoom = null; descriptors?.second?.invoke(); descriptors = null }
         scope.cancel()
     }
 }

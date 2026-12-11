@@ -42,8 +42,10 @@ jobs:
       # The offline relay the Kotlin relay pool is tested against.
       - run: npm ci
       # The real KithMoot, pinned, for the tests that Kinclude and KithMoot
-      # still understand each other (KithMootInteropTest): its own agent
-      # makes and joins rooms against Kinclude over the offline relay.
+      # still understand each other: its own agent makes and joins rooms
+      # against Kinclude over the offline relay (KithMootInteropTest), and
+      # its own code reads Kinclude's calls and Kinclude reads its
+      # (KithMootCallWireTest).
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
           repository: forgesworn/kithmoot

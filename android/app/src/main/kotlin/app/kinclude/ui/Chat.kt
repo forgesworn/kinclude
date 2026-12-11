@@ -104,6 +104,13 @@ fun ChatScreen(graph: AppGraph, roomId: String, back: () -> Unit, call: () -> Un
     }
 
     val startCall = rememberCall(graph, room, onStarted = call)
+    // While the room is on screen this phone is present in it, as KithMoot phones see it; the call
+    // object watches for a call server another member shared here.
+    androidx.compose.runtime.DisposableEffect(roomId) {
+        val release = room.roster.hold()
+        graph.callFor(room)
+        onDispose { release() }
+    }
 
     Scaffold(
         topBar = {
@@ -123,7 +130,7 @@ fun ChatScreen(graph: AppGraph, roomId: String, back: () -> Unit, call: () -> Un
                     if (v.reading) {
                         // Calls start only from a phone with its own call (TURN) server: without one too many
                         // never connect. Anyone can still join a call someone else started.
-                        if (graph.canStartCalls) {
+                        if (graph.canStartCall(room)) {
                             IconButton({ startCall(true) }) { Icon(Icons.Filled.Videocam, "Video call") }
                             IconButton({ startCall(false) }) { Icon(Icons.Filled.Call, "Voice call") }
                         }
@@ -346,6 +353,10 @@ private fun PeopleSheet(graph: AppGraph, h: Household, room: KincludeRoom, v: Ro
                         }, Modifier.fillMaxWidth()) { Text("Send ${p.name ?: names(p.invitee)} a KithMoot link") }
                     }
                 }
+                if (graph.spryPairing != null && !room.madeHere && v.reading) {
+                    HorizontalDivider()
+                    ShareCallServer(graph, room)
+                }
                 if (v.role == MemberRole.ADULT) {
                     HorizontalDivider()
                     Text("Invite", style = MaterialTheme.typography.titleSmall)
@@ -370,7 +381,7 @@ private fun PeopleSheet(graph: AppGraph, h: Household, room: KincludeRoom, v: Ro
 
 /** Ask for the microphone (and camera), join the room's call, then go to the call screen. */
 @Composable
-fun rememberCall(graph: AppGraph, room: KincludeRoom, onStarted: () -> Unit): (Boolean) -> Unit {
+fun rememberCall(graph: AppGraph, room: app.kinclude.core.CallRoom, onStarted: () -> Unit): (Boolean) -> Unit {
     val scope = rememberCoroutineScope()
     var wantVideo by remember { mutableStateOf(false) }
     val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { granted ->
@@ -383,5 +394,21 @@ fun rememberCall(graph: AppGraph, room: KincludeRoom, onStarted: () -> Unit): (B
     return { video ->
         wantVideo = video
         launcher.launch(if (video) arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.CAMERA) else arrayOf(Manifest.permission.RECORD_AUDIO))
+    }
+}
+
+
+/** "Share my call server here": everyone in the room then calls through it. */
+@Composable
+internal fun ShareCallServer(graph: AppGraph, room: app.kinclude.core.CallRoom) {
+    val scope = rememberCoroutineScope()
+    var on by remember(room.roomId) { mutableStateOf(graph.sharesCallServer(room.roomId)) }
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text("Share my call server here", fontWeight = FontWeight.SemiBold)
+            Text("Everyone in this room can then call through it. Turning it off stops their access within five minutes.",
+                style = MaterialTheme.typography.bodySmall)
+        }
+        androidx.compose.material3.Switch(on, { next -> on = next; scope.launch { graph.setShareCallServer(room, next) } })
     }
 }

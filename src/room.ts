@@ -25,6 +25,10 @@ import {
   type RekeyRecipient,
 } from '@forgesworn/fold-kit'
 import type { Filter } from 'nostr-tools/filter'
+import { CALL_BELL_KIND, callBellListenTags, decodeCallBell, encodeCallBell, ringFromBells, type CallBell, type CallBellState, type CallMembership, type Ring } from './call-wire.js'
+import { RoomRoster, type EpochKeys } from './roster.js'
+
+function pick(e: { id: string; key: Uint8Array }): { id: string; key: Uint8Array } { return { id: e.id, key: e.key } }
 import { ApprovalBook, FamilyGraph, TierLedger } from './family.js'
 import { roomDeviceKey, wrapInvitation, type InvitationEnvelope } from './invite.js'
 import { decodeMessage, encodeMessage, newMessageId, MAX_CLOCK_SKEW_SECONDS, type KincludePayload, type RoomMessage, type Stream } from './messages.js'
@@ -124,10 +128,14 @@ export interface RoomView {
   openable: string[]
   /** The room's call, as its history tells it: who joined and has not left,
    *  in the last `CALL_RECORD_HOURS`. Whether they are still on it is the
-   *  call's own presence (`RoomCall`). */
+   *  roster (`RoomCall`). */
   call: { id: string; on: Array<{ participant: string; video: boolean; at: number }> } | undefined
   /** Joins and leaves, newest last, for the room's history. */
   callLog: Array<{ participant: string; call: string; state: 'join' | 'leave'; video: boolean; at: number }>
+  /** A call somebody else rang for here, from either app, that still rings. */
+  ringing?: Ring
+  /** Calls the room's bells have spoken of: for these, the bells alone decide ringing. */
+  belled: string[]
 }
 
 /** How long a join with no leave still counts as somebody on the call, for
@@ -145,7 +153,7 @@ export interface CallContext {
   transport: RelayTransport
   now: () => number
   /** The current epoch, when this device holds it and may read. */
-  epoch: { epoch: number; key: Uint8Array } | undefined
+  epoch: { epoch: number; id: string; key: Uint8Array } | undefined
   readers: string[]
 }
 
@@ -333,6 +341,8 @@ export class KincludeRoom {
 
   close(): void {
     this.closed = true
+    this.bellSub?.stop()
+    this.rosterCache?.close()
     for (const u of this.subs) u()
     for (const u of this.mainSubs.values()) u()
     this.mainSubs.clear()
@@ -637,6 +647,8 @@ export class KincludeRoom {
       } catch (err) {
         console.error('kinclude: settle failed', err)
       }
+      this.roster.refresh()
+      this.watchBells()
       this.opts.onChange?.()
       for (const l of this.listeners) l()
     })
@@ -659,9 +671,55 @@ export class KincludeRoom {
     return {
       roomId: this.roomId, me: this.me, device: this.device, deviceSk: this.deviceSk, credential: this.credential,
       transport: this.opts.transport, now: () => this.now(),
-      epoch: reading ? { epoch: s!.epoch, key: deriveEpoch({ epoch: s!.epoch, secret: secret! }).key } : undefined,
+      epoch: reading ? { epoch: s!.epoch, ...pick(deriveEpoch({ epoch: s!.epoch, secret: secret! })) } : undefined,
       readers: s?.readers ?? [],
     }
+  }
+
+  private readingEpoch(): EpochKeys | undefined {
+    const e = this.callContext().epoch
+    return e ? { id: e.id, key: e.key } : undefined
+  }
+
+  private rosterCache: RoomRoster | undefined
+  /** Who is here: KithMoot's roster, published while a screen or a call holds it. */
+  get roster(): RoomRoster {
+    this.rosterCache ??= new RoomRoster({
+      transport: this.opts.transport, participant: this.me, device: this.device, deviceSk: this.deviceSk,
+      credential: () => this.credential, ...(this.opts.name ? { name: this.opts.name } : {}), roomId: this.roomId,
+      epoch: () => (this.credential ? this.readingEpoch() : undefined), now: () => this.now(),
+      onChange: () => this.queueSettle(),
+    })
+    return this.rosterCache
+  }
+
+  private readonly bells = new Map<string, CallBell>()
+  private bellSub: { id: string; stop: () => void } | undefined
+
+  /** Ring, answer or end a call for everyone in the room, KithMoot devices included. */
+  async ringBell(state: CallBellState, call: CallMembership): Promise<void> {
+    const keys = this.readingEpoch()
+    if (!keys || !this.credential) return
+    await this.opts.transport.publish(encodeCallBell({ roomId: this.roomId, key: keys.key, deviceSk: this.deviceSk, state, call, createdAt: this.now(), credential: this.credential }))
+  }
+
+  private watchBells(): void {
+    const keys = this.credential ? this.readingEpoch() : undefined
+    if (!keys) { this.bellSub?.stop(); this.bellSub = undefined; return }
+    const tags = callBellListenTags(keys.key, this.now())
+    const id = keys.id + tags.join(',')
+    if (this.bellSub?.id === id) return
+    this.bellSub?.stop()
+    const stop = this.opts.transport.subscribe([{ kinds: [CALL_BELL_KIND], '#d': tags }], (e) => {
+      const k = this.readingEpoch()
+      if (!k || this.seen.has(e.id)) return
+      this.seen.add(e.id)
+      const bell = decodeCallBell(e, { roomId: this.roomId, key: k.key, now: this.now() })
+      if (!bell) return
+      this.bells.set(e.id, bell)
+      this.queueSettle()
+    })
+    this.bellSub = { id, stop }
   }
 
   /** Record joining or leaving the room's call, and wait for the relay. */
@@ -1066,7 +1124,7 @@ export class KincludeRoom {
 
   // ------------------------------------------------------------ views
 
-  private callView(): Pick<RoomView, 'call' | 'callLog'> {
+  private callView(): Pick<RoomView, 'call' | 'callLog' | 'ringing' | 'belled'> {
     const log = this.callRecords
       .filter((r) => this.belongs(r.epoch, r.participant, r.at))
       .sort((a, b) => a.at - b.at)
@@ -1079,7 +1137,9 @@ export class KincludeRoom {
     const call = newest
       ? { id: newest.call, on: joined.filter((r) => r.call === newest.call).map((r) => ({ participant: r.participant, video: r.video, at: r.at })) }
       : undefined
-    return { call, callLog: log }
+    const participantOf = (d: string) => [...this.devices].find(([, m]) => m.has(d))?.[0] ?? this.roster.present().find((p) => p.entry.device === d)?.entry.participant
+    const ringing = ringFromBells([...this.bells.values()], this.me, this.now(), participantOf)
+    return { call, callLog: log, ...(ringing ? { ringing } : {}), belled: [...new Set([...this.bells.values()].map((b) => b.call.id))] }
   }
 
   view(): RoomView {

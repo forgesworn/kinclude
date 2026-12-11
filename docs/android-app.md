@@ -62,6 +62,13 @@ in the same plain words as the site, and nowhere else.
 - **The call screen** is full screen: the other people's video in a
   grid, your own in a corner, and mute, camera, speaker and hang-up along
   the bottom.
+- **With KithMoot.** Calls use KithMoot's roster, signals and call bells
+  (protocol §8), so a family room's call reaches a KithMoot app in it, and
+  a KithMoot room's call reaches Kinclude. A call answered in either app
+  stops the person's other phones ringing.
+- **Call servers** are never a default. A person types one in, or pairs
+  the phone with a Spry call server by the link its owner gives them
+  (Family → Call servers). The room's own phone may share it with the room.
 - **Implementation.** `RoomCall` in `android/core` keeps the rules; the
   app supplies WebRTC through `CallEnvironment`, using the maintained
   `io.github.webrtc-sdk:android` build KithMoot already pins.
@@ -126,12 +133,13 @@ Kinclude's screens are its own.
   - a live call takes fresh logins from a call server that hands out short ones;
   - a new invitation shows in the chats list at once.
 - **Alongside the KithMoot app (unreleased):**
-  - **KithMoot rooms.** An adult's phone joins a KithMoot group room from its link, such as a game's world chat, and reads and writes there. It is listed apart from the family rooms, and the screen says that Kinclude's approvals and oversight do not apply. A child's phone never joins one. Text only: no calls, reactions or files yet.
+  - **KithMoot rooms.** An adult's phone joins a KithMoot group room from its link, such as a game's world chat, and reads and writes there. It is listed apart from the family rooms, and the screen says that Kinclude's approvals and oversight do not apply. A child's phone never joins one. Text and calls; no reactions or files yet.
   - **KithMoot users in a family room.** Once an adult is approved and invited, the room's own phone can send them a KithMoot link. Their KithMoot app opens it, and its key request counts as their arrival. The same approvals decide whether they are let in, and the link lets in nobody else. Only adults: a parent's own app must apply the oversight rules, and a child's signer cannot do what KithMoot asks.
   - **Bots.** A bot that carries KithMoot's ownership proof shows as its owner's ("Mum's bot"), in both kinds of room. In a family room a bot is approved like any other adult.
   - **Ringing** stops on a phone once its person has answered on another of their phones.
   - **Tested against the real KithMoot.** In CI, KithMoot's own agent, pinned, makes and joins rooms with Kinclude over the offline relay (`net/src/test/.../KithMootInteropTest.kt`).
-  - **Not yet:** calls between Kinclude and KithMoot. Kinclude's call layer has its own presence and signalling, and KithMoot only talks to devices on its roster. Calls between the two apps need Kinclude's calls rebuilt on KithMoot's roster and call bells.
+  - **Calls between Kinclude and KithMoot.** Kinclude's calls now run on KithMoot's roster, signals and call bells, in family rooms and KithMoot rooms alike. Tested against KithMoot's own code in CI (`net/src/test/.../KithMootCallWireTest.kt`).
+  - **A shared call server.** A phone pairs with a Spry call server the KithMoot way, from its owner's link, and the room's own phone may share it with the room. Never on by default.
 - **Next:**
   - a child's phone signing through the guardian's My Signet (NIP-46);
   - Android telecom (`ConnectionService`) for calls;

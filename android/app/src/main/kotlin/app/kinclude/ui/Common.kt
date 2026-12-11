@@ -43,6 +43,9 @@ fun nameOf(household: Household, views: Collection<RoomView>, pk: String): Strin
     household.data.guardians.firstOrNull { it.pk == pk }?.name?.let { return it }
     household.data.contacts.firstOrNull { it.pk == pk }?.name?.let { return it }
     for (v in views) v.state?.member(pk)?.name?.let { return it }
+    // Somebody on the KithMoot app names themself in the roster: shown with their key, since anyone can type any name.
+    val rosters = household.rooms.values.map { it.roster } + household.kithmoot.values.map { it.roster }
+    for (r in rosters) r.present().firstOrNull { it.entry.participant == pk }?.entry?.name?.let { return "$it (${pk.take(6)}…)" }
     return "${pk.take(6)}…${pk.takeLast(4)}"
 }
 

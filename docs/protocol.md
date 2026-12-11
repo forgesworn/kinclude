@@ -42,7 +42,9 @@ fold-kit's epoch desk accepts only room-scoped credentials.
 | 1482 | Rumor: a child's phone telling its guardians the family (§7) | Never; inside a seal |
 | 20480 | Pairing exchange (§7) | Ephemeral |
 | 20462 / 21059 | KithMoot call signal, and its wrap (§8) | 21059 ephemeral, NIP-40 expiry 60 s |
-| 20481 | Call presence (§8) | Ephemeral |
+| 20461 | KithMoot roster: who is in a room, and on its call (§8) | Ephemeral |
+| 1464 | KithMoot call bell (§8) | Regular, NIP-40 expiry 120 s |
+| 20465 | KithMoot room descriptor: a shared call server (§8) | Ephemeral |
 
 ## 2. Statements
 
@@ -292,52 +294,96 @@ The exchange runs like this:
 
 ## 8. Calls
 
-A call is a mesh: one WebRTC peer connection per pair of devices on it.
-The code is `src/call-wire.ts` and `src/call.ts`.
+A call is a mesh: one WebRTC peer connection per pair of devices on it. It
+is KithMoot's call model, so a Kinclude phone and a KithMoot app in the same
+room are on the same call. The code is `src/call-wire.ts`, `src/roster.ts`
+and `src/call.ts`; on Android, `Call.kt`, `Roster.kt` and `Spry.kt`.
 
-**Signalling** is KithMoot's call signalling profile 1, unchanged:
+**The roster** says who is here, and who is on a call. It is KithMoot's
+kind 20461, signed by the room device key, tagged `d` = the current epoch
+id, its content NIP-44 under the epoch key as the conversation key:
+`{ participant, device, credential, name?, tracks, claims, updatedAt,
+reply?, left?, spryKey, call? }`.
 
-1. An `offer`, `answer` or `ice` body is the content of a kind 20462 event
-   signed by the room device key. Its tags are `p` (recipient device),
-   `call-id` (room id), `alt` and `kithmoot` = `1`.
+- `call` is `{ id, since }`: the call this device is on (32 hex) and when
+  it joined. Leaving the call is a new entry without `call`; `left` means
+  leaving the room.
+- `tracks` names the device's media as `{ trackId, role: mic|camera }`.
+- A device publishes every 20 seconds while something holds its roster
+  (the room's screen open, or a call), and answers a newcomer at once with
+  `reply`. A reader drops an entry after 100 seconds, and one whose
+  credential is not this device's for this room and participant.
+
+**Signalling** is KithMoot's call signalling profile 1:
+
+1. An `offer`, `answer` or `ice` body `{ type, roomId, sdp?, candidate? }`
+   is the content of a kind 20462 event signed by the room device key. Its
+   tags are `p` (recipient device), `call-id` (= `roomId`), `alt` and
+   `kithmoot` = `1`.
 2. The signed event is NIP-44 encrypted, whole, from a throwaway key to the
    recipient device.
 3. The result goes inside a kind 21059 tagged only `p` and
    `expiration` = inner time + 60.
 
-Kinclude adds `call` (the call id) to the body. A reader drops anything
-more than 20 seconds from its inner time, or addressed elsewhere.
+`roomId` is the stable room id. KithMoot's Android app writes and reads the
+current epoch id instead, so a reader accepts either, and a writer uses the
+epoch id for a device whose roster entry has `callProfile` 2. A reader
+drops anything more than 20 seconds from its inner time, or addressed
+elsewhere.
 
-**Presence** says who is on the call. It is a kind 20481, signed by the
-room device key:
+Negotiation is KithMoot's: the device with the lower key is polite. The
+other offers at once; the polite one offers too if nothing has come in
+three seconds. An unanswered offer is sent again at 1, 2, 4 and 8 seconds,
+then every 8. Crossed offers: the polite side gives way. An offer with a
+new SDP `o=` session means the other phone started afresh, and so does
+this one.
 
-- tag `d` = `HKDF-SHA256(epochKey, ∅, "kinclude/v1/call-presence-tag")`;
-- content NIP-44 under `HKDF-SHA256(epochKey, ∅,
-  "kinclude/v1/call-presence-key")` of
-  `{ call, state: on|off, participant, device, credential, video, at }`.
+**Bells** ring the room's other phones, closed apps included. A bell is
+KithMoot's kind 1464, signed by a throwaway key, tagged `d` = the first
+32 hex of `HMAC-SHA256(HKDF(epochKey, ∅, "kithmoot/v1/call-bell-tag"),
+"kithmoot-call-bell-v1|" + UTC day)` and `expiration` = +120 s. Its content,
+NIP-44 under `HKDF(epochKey, ∅, "kithmoot/v1/call-bell-key")`, is
+`{ v: 1, state, call, device, sig, credential }`, where `sig` is the device
+key's Schnorr signature over the SHA-256 of
+`kithmoot/v1/call-bell:<roomId>:<state>:<call id>:<since>:<created_at>`.
 
-Each device sends one every 10 seconds while on the call, and at once when
-it sees somebody new. A reader drops one more than 30 seconds old, and one
-whose credential is not this device's for this room. The keys come from
-the current epoch, so only a reader can write or read presence.
+- `start`: joining a call nobody else here is on.
+- `answer`: joining a call that began in the last two minutes.
+- `end`: the last one out.
 
-**Rules**, each a test in `test/call.test.ts`:
+A phone rings for somebody else's `start` for up to 60 seconds. It stops
+on that call's `end`, or on an `answer` from any device of the same person.
+
+**A call server** (TURN) is never a default. A person may type one in, or
+pair a phone with a Spry call server the KithMoot way, by a pairing link
+its owner gives them. A paired phone that made a room may share its server
+with that room: it publishes the server's address in a kind 20465
+descriptor (`d` = epoch id, NIP-44 under the epoch key), takes a grant for
+the room (scope `HMAC-SHA256(pairingKey, "spry-scope-v1:" + roomId)`), and
+registers the others' `spryKey`s, at most two per person, sealing the grant
+once everyone present has one. Every request is NIP-98 (kind 27235).
+Credentials are fetched only for a call, renewed when 90 seconds remain,
+and only from the host that granted them; the address must be public HTTPS.
+Leaving or unpairing removes the grant and the pairing.
+
+**Rules**, each a test in `test/call.test.ts` and `CallTest.kt`:
 
 1. **Joining is said first.** A device publishes a `call` join message in
-   the main stream, and waits for the relay to acknowledge it, before it
-   sends presence, signals or media. It records a `leave` when it leaves.
-   The room's history therefore shows who was on every call.
+   the main stream, and waits for the relay to acknowledge it, before its
+   roster says it is on the call, before a bell, a signal or media. It
+   records a `leave` when it leaves. The room's history therefore shows who
+   was on every call.
 2. **A phone only connects to people it shows.** A device negotiates only
-   with devices whose fresh presence it holds, for its call, whose person
-   is in the room state's `readers`. The lower device key makes the offer.
-   An offer that arrives before its sender's presence waits for the
-   presence; it is never answered blind.
+   with devices the roster shows on its call, whose person is in the room
+   state's `readers`. An offer that arrives before its sender's roster
+   entry waits for it; it is never answered blind.
 3. **The call follows the key set.** When the state stops listing
    somebody as a reader, every phone closes its connection to them. A phone
    that can no longer read the room leaves the call.
-4. **One call per room.** A device joins the call it sees in presence, or
-   the newest recorded in the room's history, or starts one with a random
-   id. Two calls started at once merge into the lower id.
+4. **One call per room.** A device joins the call KithMoot would pick: the
+   one with most devices on it, then the oldest, then the lowest id; else
+   the newest in the room's history; else a new random id. Two calls
+   started at once become that one.
 
 So a guardian at tier 3 cannot be on the call: they hold no key. A guardian
 at tiers 1 and 2 can, and shows on it like anybody else. There is no

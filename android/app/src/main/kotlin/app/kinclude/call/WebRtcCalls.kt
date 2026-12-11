@@ -114,6 +114,8 @@ class WebRtcCalls(private val context: Context, private val log: (String) -> Uni
             return factory.createVideoTrack("kinclude-camera", source)
         }
 
+        // Named in the roster, so a KithMoot phone knows which track is which.
+        override val trackIds: Map<String, String> get() = buildMap { put("mic", audio.id()); video?.let { put("camera", it.id()) } }
         override fun setMuted(muted: Boolean) { audio.setEnabled(!muted) }
         override fun setCameraOff(off: Boolean) { video?.setEnabled(!off) }
 
@@ -221,7 +223,9 @@ class WebRtcCalls(private val context: Context, private val log: (String) -> Uni
         override suspend fun createOffer() = create(offer = true)
         override suspend fun createAnswer() = create(offer = false)
         override suspend fun setLocal(type: String, sdp: String) = set(true, type, sdp)
-        override suspend fun setRemote(type: String, sdp: String) { set(false, type, sdp); remoteSet = true }
+        override suspend fun setRemote(type: String, sdp: String) { set(false, type, sdp); remoteSet = true; remote = sdp }
+        @Volatile private var remote: String? = null
+        override val remoteSdp: String? get() = remote
 
         override suspend fun addIceCandidate(json: String) {
             val o = Json.parseToJsonElement(json).jsonObject

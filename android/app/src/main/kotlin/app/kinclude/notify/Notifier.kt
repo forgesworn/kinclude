@@ -103,21 +103,26 @@ class Notifier(private val context: Context) {
     @Suppress("MissingPermission")
     private fun call(roomId: String, v: RoomView, h: Household, names: (String) -> String, onIt: Boolean, now: Long) {
         val c = v.call
+        // A call with bells (KithMoot's, which Kinclude rings too) rings by its bells, so an answer in
+        // either app stops it; a call from an older Kinclude, by the room's history.
+        val ring = v.ringing?.takeIf { v.reading && !onIt }
+        val byHistory = c != null && c.id !in v.belled && shouldRing(c, h.me, v.reading, onIt, now)
         // Answered on another of this person's devices, or over: stop ringing here.
-        if (!shouldRing(c, h.me, v.reading, onIt, now)) { manager.cancel(roomId, ID_CALL); return }
-        c!!
-        val others = c.on.filter { it.participant != h.me }
+        if (ring == null && !byHistory) { manager.cancel(roomId, ID_CALL); return }
+        val callId = ring?.call ?: c!!.id
+        val others = if (ring != null) listOf(ring.from) else c!!.on.filter { it.participant != h.me }.map { it.participant }
+        val video = ring == null && c!!.on.any { it.participant != h.me && it.video }
         // Once per call.
-        if (prefs.getString("call.$roomId", null) == c.id) return
-        prefs.edit().putString("call.$roomId", c.id).apply()
-        val caller = Person.Builder().setName(names(others.first().participant)).setImportant(true).build()
+        if (prefs.getString("call.$roomId", null) == callId) return
+        prefs.edit().putString("call.$roomId", callId).apply()
+        val caller = Person.Builder().setName(names(others.first())).setImportant(true).build()
         val answer = open(roomId, true, roomId.hashCode() + 1)
         val decline = PendingIntent.getBroadcast(context, roomId.hashCode() + 2,
             Intent(context, DeclineReceiver::class.java).putExtra(EXTRA_ROOM, roomId), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         manager.notify(roomId, ID_CALL, NotificationCompat.Builder(context, CALLS)
             .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle(v.name)
-            .setContentText("${list(others.map { names(it.participant) })} ${if (others.any { it.video }) "video" else "voice"} call")
+            .setContentText("${list(others.map { names(it) })} ${if (video) "video" else "voice"} call")
             .setStyle(NotificationCompat.CallStyle.forIncomingCall(caller, decline, answer))
             .setCategory(NotificationCompat.CATEGORY_CALL)
             .setPriority(NotificationCompat.PRIORITY_MAX)

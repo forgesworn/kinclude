@@ -96,7 +96,8 @@ src/            the library
   invite.ts       sealed invitations and per-room keys
   pairing.ts      pairing a child's phone in person
   household.ts    one person on one phone
-  call-wire.ts    call signalling (KithMoot profile 1) and presence
+  call-wire.ts    call signals (KithMoot profile 1) and call bells
+  roster.ts       KithMoot roster: who is in a room and on its call
   call.ts         voice and video calls, a mesh per room
 app/            the web client (Vite, Preact)
 test/           scenario tests, the offline relay, Playwright specs in test/e2e/

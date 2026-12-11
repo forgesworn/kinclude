@@ -78,6 +78,44 @@ class AppGraph(private val context: Context) {
     @Volatile var pairingOffer: app.kinclude.core.PairingOffer? = null
 
     private var pool: RelayPool? = null
+
+    // ------------------------------------------------------------ call server
+    // A family's own call server (Spry on a node), paired from a link its owner
+    // made. Never a default: without a pairing this phone uses only the call
+    // servers typed in below and any a member shared in a room.
+    private val spryFile = app.kinclude.data.SealedFile(java.io.File(context.filesDir, "spry-pairing.sealed"))
+    val spry by lazy { app.kinclude.core.SpryClient(app.kinclude.net.SpryHttpClient()) }
+    @Volatile private var pairingLoaded = false
+    @Volatile private var pairingCache: app.kinclude.core.SpryPairing? = null
+
+    /** This phone's pairing with a call server, if its person made one. */
+    val spryPairing: app.kinclude.core.SpryPairing?
+        get() {
+            if (!pairingLoaded) {
+                pairingCache = runCatching { spryFile.read()?.let { app.kinclude.core.SpryPairing.fromJson(kotlinx.serialization.json.Json.parseToJsonElement(it) as kotlinx.serialization.json.JsonObject) } }.getOrNull()
+                pairingLoaded = true
+            }
+            return pairingCache
+        }
+
+    /** Pair with a call server from the link its owner made. */
+    suspend fun pairCallServer(link: String) {
+        val pair = spry.pair(app.kinclude.core.SpryPairLink.parse(link, System.currentTimeMillis() / 1000))
+        kotlinx.coroutines.withContext(Dispatchers.IO) { spryFile.write(pair.toJson().toString()) }
+        pairingCache = pair; pairingLoaded = true
+        roomCalls.values.forEach { c -> scope.launch { runCatching { c.spry?.maintain() } } }
+        changed()
+    }
+
+    /** Unpair: the node forgets this phone, and every room's grant goes with it. */
+    suspend fun unpairCallServer() {
+        val pair = spryPairing ?: return
+        roomCalls.values.forEach { c -> runCatching { c.spry?.leave() } }
+        runCatching { spry.unpair(pair) }
+        kotlinx.coroutines.withContext(Dispatchers.IO) { spryFile.delete() }
+        pairingCache = null
+        changed()
+    }
     private val otherPools = java.util.concurrent.CopyOnWriteArrayList<RelayPool>()
     val calls by lazy { WebRtcCalls(context).also { it.relayOnly = relayOnly } }
 
@@ -205,19 +243,40 @@ class AppGraph(private val context: Context) {
         otherPools.forEach { it.close() }; otherPools.clear()
         identities.delete()
         store.delete()
+        spryFile.delete(); pairingCache = null
         prefs.edit().remove("backup.at").remove("backup.rooms").apply()
         _household.value = null
         changed()
     }
 
-    fun callFor(room: KincludeRoom): RoomCall = roomCalls.getOrPut(room.roomId) {
-        RoomCall(room, calls, iceServers.map { WebRtcCalls.ice(it) }, onChange = { changed() }).also { it.watch() }
+    fun callFor(room: app.kinclude.core.CallRoom): RoomCall = synchronized(roomCalls) {
+        roomCalls.getOrPut(room.roomId) {
+            RoomCall(room, calls, iceServers.map { WebRtcCalls.ice(it) }, onChange = { changed() }).also { c ->
+                val ctx = room.callContext()
+                c.spry = app.kinclude.core.RoomSpry(spry, { spryPairing }, room.roomId, ctx.deviceSk, ctx.me, ctx.device, room.madeHere,
+                    { sharesCallServer(room.roomId) }, { c.spryRoster() }, { room.removedPeople() }, { c.publishOffer(it) })
+                c.watch()
+            }
+        }
     }
 
-    fun activeCall(): Pair<KincludeRoom, RoomCall>? {
+    /** Whether this phone can start a call here: a TURN server typed in, its own paired server, or one shared in the room. */
+    fun canStartCall(room: app.kinclude.core.CallRoom): Boolean =
+        canStartCalls || spryPairing != null || roomCalls[room.roomId]?.spry?.available() == true
+
+    /** "Share my call server here", for a room this phone did not make. Kept on this phone only. */
+    fun sharesCallServer(roomId: String): Boolean = prefs.getBoolean("spry.share.$roomId", false)
+    suspend fun setShareCallServer(room: app.kinclude.core.CallRoom, on: Boolean) {
+        prefs.edit().putBoolean("spry.share.${room.roomId}", on).apply()
+        val s = callFor(room).spry ?: return
+        if (on) runCatching { s.maintain() } else runCatching { s.stopSharing(); s.maintain() }
+        changed()
+    }
+
+    fun activeCall(): Pair<app.kinclude.core.CallRoom, RoomCall>? {
         val h = _household.value ?: return null
         return roomCalls.entries.firstNotNullOfOrNull { (id, c) ->
-            val room = h.rooms[id]
+            val room: app.kinclude.core.CallRoom? = h.rooms[id] ?: h.kithmoot[id]
             if (room != null && c.status != RoomCall.Status.IDLE) room to c else null
         }
     }
