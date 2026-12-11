@@ -147,10 +147,10 @@ fun ChatScreen(graph: AppGraph, roomId: String, back: () -> Unit, call: () -> Un
     ) { padding ->
         Column(Modifier.padding(padding).fillMaxSize()) {
             OversightLines(h, v, names) { people = true }
-            // A call is on and this phone is not in it: say so where it can be joined.
-            v.call?.takeIf { c -> v.reading && c.on.none { it.participant == h.me } }?.let { c ->
-                val video = c.on.any { it.video }
-                ActionCard("${list(c.on.map { names(it.participant) }.distinct())} ${if (c.on.size == 1) "is" else "are"} on a ${if (video) "video" else "voice"} call.", "Join") { startCall(video) }
+            // A call is on and this phone is not in it: say so where it can be joined. The roster shows
+            // calls from either app; the room's history covers a phone that has not heard the roster yet.
+            if (v.reading) LiveCallCard(graph, room, names, startCall) {
+                v.call?.takeIf { c -> c.on.none { it.participant == h.me } }?.let { c -> c.on.map { it.participant }.distinct() to c.on.any { it.video } }
             }
             v.stateProblem?.let { Notice("This room changed in a way this phone could not check: $it. It is showing the last state it could check.") }
             if (v.gatedFor.isNotEmpty() && v.unrevealed > 0 && !reading) {
@@ -284,7 +284,7 @@ private fun Notice(text: String) {
 }
 
 @Composable
-private fun ActionCard(text: String, action: String, onAction: () -> Unit) {
+internal fun ActionCard(text: String, action: String, onAction: () -> Unit) {
     Card(Modifier.fillMaxWidth().padding(12.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Text(text)
@@ -397,6 +397,20 @@ fun rememberCall(graph: AppGraph, room: app.kinclude.core.CallRoom, onStarted: (
     }
 }
 
+
+/** "Sam is on a voice call. Join": the room's live call, from the roster, when this phone is not on it;
+ *  [history] answers when the roster shows none. */
+@Composable
+internal fun LiveCallCard(graph: AppGraph, room: app.kinclude.core.CallRoom, names: (String) -> String, startCall: (Boolean) -> Unit,
+                          history: () -> Pair<List<String>, Boolean>? = { null }) {
+    val live = fromGraph(graph, room.roomId, "live-call") {
+        val call = graph.callFor(room)
+        if (call.status != app.kinclude.core.RoomCall.Status.IDLE) null
+        else call.onCall().takeIf { it.isNotEmpty() }?.let { on -> on.map { it.participant }.distinct() to on.any { it.video } }
+    }
+    val (people, video) = live ?: history() ?: return
+    ActionCard("${list(people.map(names))} ${if (people.size == 1) "is" else "are"} on a ${if (video) "video" else "voice"} call.", "Join") { startCall(video) }
+}
 
 /** "Share my call server here": everyone in the room then calls through it. */
 @Composable

@@ -217,6 +217,7 @@ class WebRtcCalls(private val context: Context, private val log: (String) -> Uni
                 override fun onCreateFailure(error: String?) = Unit
             }
             val desc = SessionDescription(SessionDescription.Type.fromCanonicalForm(type), sdp)
+            log("${if (local) "this phone's" else "the other phone's"} $type: ${sdpShape(sdp)}")
             if (local) pc.setLocalDescription(observer, desc) else pc.setRemoteDescription(observer, desc)
         }
 
@@ -248,4 +249,18 @@ class WebRtcCalls(private val context: Context, private val log: (String) -> Uni
     companion object {
         fun ice(line: String): IceServer = parseIceLine(line)
     }
+}
+
+/** "audio sendrecv, video recvonly": each media section and its direction, for the call log. No keys or addresses. */
+internal fun sdpShape(sdp: String): String {
+    val out = ArrayList<String>()
+    var kind: String? = null; var dir = "sendrecv"; var port = ""
+    fun flush() { kind?.let { out += "$it${if (port == "0") " rejected" else " $dir"}" } }
+    for (line in sdp.lineSequence()) {
+        val l = line.trim()
+        if (l.startsWith("m=")) { flush(); val parts = l.substring(2).split(' '); kind = parts[0]; port = parts.getOrElse(1) { "" }; dir = "sendrecv" }
+        else if (l == "a=sendrecv" || l == "a=sendonly" || l == "a=recvonly" || l == "a=inactive") dir = l.substring(2)
+    }
+    flush()
+    return out.joinToString(", ")
 }

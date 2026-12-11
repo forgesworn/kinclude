@@ -53,6 +53,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * One device's view of, and part in, one Kinclude room: the Kotlin twin of
@@ -140,14 +141,24 @@ suspend fun createRoomCredential(identity: KincludeSigner, device: String, roomI
     identity.signEvent(KIND_DEVICE_CREDENTIAL, now, listOf(listOf("d", roomId), listOf("device", device), listOf("expiration", expiresAt.toString())), "")
 
 /** Join from stored admission alone: the group invitation and any
- *  retirement in one query, waiting for end-of-stored-events. */
+ *  retirement in one query. End-of-stored-events from the relays already
+ *  up is not the end: a relay still connecting may be the one holding the
+ *  invitation, so until it turns up the query waits out [timeoutMs]. */
 suspend fun requestPersistentAdmission(transport: RelayTransport, invitation: RoomInvitation, timeoutMs: Long = 10_000): ByteArray {
     val id = deriveInvitationId(invitation)
     val found = ArrayList<NostrEvent>()
     val done = CompletableDeferred<Unit>()
+    val invited = CompletableDeferred<Unit>()
     val stop = transport.subscribe(listOf(Filter(listOf(KIND_GROUP_INVITATION, KIND_INVITATION_RETIREMENT), mapOf("d" to listOf(id)))),
-        { synchronized(found) { found += it } }, { done.complete(Unit) })
-    try { withTimeout(timeoutMs) { done.await() } } finally { stop() }
+        { e ->
+            synchronized(found) { found += e }
+            if (decodePersistentInvitation(e, invitation) != null) invited.complete(Unit)
+        }, { done.complete(Unit) })
+    try {
+        withTimeoutOrNull(timeoutMs) { invited.await() }
+        // Found: give the relays that are up a moment to say whether it was withdrawn.
+        withTimeoutOrNull(2_000) { done.await() }
+    } finally { stop() }
     val events = synchronized(found) { found.toList() }
     if (events.any { decodeInvitationRetirement(it, invitation) }) throw IllegalStateException("This invitation has been withdrawn.")
     return events.firstNotNullOfOrNull { decodePersistentInvitation(it, invitation)?.secret } ?: throw IllegalStateException("The invitation is not available.")
