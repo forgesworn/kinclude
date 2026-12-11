@@ -1,6 +1,7 @@
 package app.kinclude.ui
 
 import android.Manifest
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -58,6 +59,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -71,6 +73,7 @@ import app.kinclude.core.Role
 import app.kinclude.core.RoomView
 import app.kinclude.core.Tier
 import app.kinclude.core.mayRemove
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
 private sealed interface Line {
@@ -121,12 +124,8 @@ fun ChatScreen(graph: AppGraph, roomId: String, back: () -> Unit, call: () -> Un
                 },
                 actions = {
                     if (v.reading) {
-                        // Calls start only from a phone with its own call (TURN) server: without one too many
-                        // never connect. Anyone can still join a call someone else started.
-                        if (graph.canStartCalls) {
-                            IconButton({ startCall(true) }) { Icon(Icons.Filled.Videocam, "Video call") }
-                            IconButton({ startCall(false) }) { Icon(Icons.Filled.Call, "Voice call") }
-                        }
+                        IconButton({ startCall(true) }) { Icon(Icons.Filled.Videocam, "Video call") }
+                        IconButton({ startCall(false) }) { Icon(Icons.Filled.Call, "Voice call") }
                     }
                 },
             )
@@ -358,12 +357,21 @@ private fun PeopleSheet(graph: AppGraph, h: Household, room: KincludeRoom, v: Ro
 @Composable
 fun rememberCall(graph: AppGraph, room: KincludeRoom, onStarted: () -> Unit): (Boolean) -> Unit {
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
     var wantVideo by remember { mutableStateOf(false) }
     val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { granted ->
         if (granted[Manifest.permission.RECORD_AUDIO] == true) scope.launch {
             val call = graph.callFor(room)
-            runCatching { call.join(wantVideo && granted[Manifest.permission.CAMERA] == true) }
-            onStarted()
+            try {
+                call.join(wantVideo && granted[Manifest.permission.CAMERA] == true)
+                if (call.status == app.kinclude.core.RoomCall.Status.ON) onStarted()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: app.kinclude.CallRelayUnavailable) {
+                Toast.makeText(context, "Your call relay is unavailable. Check Call servers in the Family tab.", Toast.LENGTH_LONG).show()
+            } catch (_: Exception) {
+                Toast.makeText(context, "The call could not start. Try again.", Toast.LENGTH_LONG).show()
+            }
         }
     }
     return { video ->
