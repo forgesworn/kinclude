@@ -309,9 +309,11 @@ reply?, left?, spryKey, call? }`.
   it joined. Leaving the call is a new entry without `call`; `left` means
   leaving the room.
 - `tracks` names the device's media as `{ trackId, role: mic|camera }`.
-- A device publishes every 20 seconds while something holds its roster
-  (the room's screen open, or a call), and answers a newcomer at once with
-  `reply`. A reader drops an entry after 100 seconds, and one whose
+- A device publishes every 20 seconds while the room is open (its screen
+  showing, with Kinclude in front) or it is on a call, and answers a
+  newcomer at once with `reply`. Each entry is stamped at least a second
+  after the device's last, so two in one second cannot arrive the wrong
+  way round. A reader drops an entry after 100 seconds, and one whose
   credential is not this device's for this room and participant.
 
 **Signalling** is KithMoot's call signalling profile 1:
@@ -373,10 +375,17 @@ Leaving or unpairing removes the grant and the pairing.
    roster says it is on the call, before a bell, a signal or media. It
    records a `leave` when it leaves. The room's history therefore shows who
    was on every call.
-2. **A phone only connects to people it shows.** A device negotiates only
-   with devices the roster shows on its call, whose person is in the room
-   state's `readers`. An offer that arrives before its sender's roster
-   entry waits for it; it is never answered blind.
+2. **Media goes only to people on the call.** KithMoot's clients keep a
+   connection to every device present in a room, on a call or not, and
+   keep retrying one that stops answering. So while a room is open a
+   Kinclude device does the same, but only with devices the roster shows
+   whose person is in the room state's `readers`, and with every media
+   section `inactive`: nothing is sent or received. A connection carries
+   media only while both devices are on the same call; joining or leaving
+   renegotiates it. An offer that arrives before its sender's roster entry
+   waits for it; it is never answered blind. (Until December 2026 a device
+   connected only to devices on its call; the KithMoot apps could not live
+   with that.)
 3. **The call follows the key set.** When the state stops listing
    somebody as a reader, every phone closes its connection to them. A phone
    that can no longer read the room leaves the call.

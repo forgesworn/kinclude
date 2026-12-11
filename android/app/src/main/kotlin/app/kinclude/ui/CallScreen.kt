@@ -75,7 +75,7 @@ fun CallScreen(graph: AppGraph, roomId: String, back: () -> Unit) {
     val (status, tiles, onCall) = state
     val startCall = rememberCall(graph, room, onStarted = {})
     LaunchedEffect(call.ended) { if (call.ended != null) back() }
-    androidx.compose.runtime.DisposableEffect(roomId) { val release = room.roster.hold(); onDispose { release() } }
+    androidx.lifecycle.compose.LifecycleResumeEffect(roomId) { val release = call.open(); onPauseOrDispose { release() } }
 
     Box(Modifier.fillMaxSize().background(Brand.Room)) {
         if (status == RoomCall.Status.IDLE) {

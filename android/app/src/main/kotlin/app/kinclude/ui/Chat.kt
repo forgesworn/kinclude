@@ -104,12 +104,10 @@ fun ChatScreen(graph: AppGraph, roomId: String, back: () -> Unit, call: () -> Un
     }
 
     val startCall = rememberCall(graph, room, onStarted = call)
-    // While the room is on screen this phone is present in it, as KithMoot phones see it; the call
-    // object watches for a call server another member shared here.
-    androidx.compose.runtime.DisposableEffect(roomId) {
-        val release = room.roster.hold()
-        graph.callFor(room)
-        onDispose { release() }
+    // While the room is on screen, with Kinclude in front, this phone is here, as a KithMoot phone sees it.
+    androidx.lifecycle.compose.LifecycleResumeEffect(roomId) {
+        val release = graph.callFor(room).open()
+        onPauseOrDispose { release() }
     }
 
     Scaffold(

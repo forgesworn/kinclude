@@ -548,9 +548,19 @@ function RoomScreen({ room, back }: { room: KincludeRoom; back: () => void }) {
   const [reason, setReason] = useState('')
   const [inviting, setInviting] = useState(false)
   const bottom = useRef<HTMLDivElement>(null)
-  // While the room is open this device shows in its roster, as KithMoot's
-  // clients do, so a call can find it and it can find the call.
-  useEffect(() => room.roster.hold(), [room])
+  // While the room is on screen and the tab is in view this device is here,
+  // as KithMoot's clients see it, with a silent connection to the others here.
+  useEffect(() => {
+    const call = callFor(room)
+    let release: (() => void) | undefined
+    const sync = () => {
+      if (document.visibilityState === 'visible') release ??= call.open()
+      else { release?.(); release = undefined }
+    }
+    sync()
+    document.addEventListener('visibilitychange', sync)
+    return () => { document.removeEventListener('visibilitychange', sync); release?.() }
+  }, [room])
 
   // A guardian who chose to read keeps reading while the room is open: each
   // new message is receipted before it is shown, never after.

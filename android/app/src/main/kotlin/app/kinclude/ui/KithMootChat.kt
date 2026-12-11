@@ -64,7 +64,11 @@ fun KithMootChatScreen(graph: AppGraph, roomId: String, back: () -> Unit, call: 
     var text by remember { mutableStateOf("") }
     var leaving by remember { mutableStateOf(false) }
     val startCall = rememberCall(graph, room, onStarted = call)
-    androidx.compose.runtime.LaunchedEffect(roomId) { graph.callFor(room) }
+    // While the room is on screen, with Kinclude in front, this phone is here, as a KithMoot phone sees it.
+    androidx.lifecycle.compose.LifecycleResumeEffect(roomId) {
+        val release = graph.callFor(room).open()
+        onPauseOrDispose { release() }
+    }
     Scaffold(
         topBar = {
             TopAppBar(

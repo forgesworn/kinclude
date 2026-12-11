@@ -24,6 +24,7 @@ import org.webrtc.IceCandidate
 import org.webrtc.IceCandidateErrorEvent
 import org.webrtc.MediaConstraints
 import org.webrtc.MediaStream
+import org.webrtc.MediaStreamTrack
 import org.webrtc.PeerConnection
 import org.webrtc.PeerConnectionFactory
 import org.webrtc.RtpReceiver
@@ -81,8 +82,8 @@ class WebRtcCalls(private val context: Context, private val log: (String) -> Uni
 
     override suspend fun startLocal(video: Boolean): LocalMedia = Local(video).also { current = it }
 
-    override fun createPeerConnection(iceServers: List<IceServer>, local: LocalMedia): PeerConnectionPort =
-        Peer(iceServers, local as Local)
+    override fun createPeerConnection(iceServers: List<IceServer>, local: LocalMedia?): PeerConnectionPort =
+        Peer(iceServers).also { it.attach(local) }
 
     inner class Local(withVideo: Boolean) : LocalMedia {
         private val audioSource = factory.createAudioSource(MediaConstraints())
@@ -129,9 +130,10 @@ class WebRtcCalls(private val context: Context, private val log: (String) -> Uni
         }
     }
 
-    private inner class Peer(iceServers: List<IceServer>, local: Local) : PeerConnectionPort {
+    private inner class Peer(iceServers: List<IceServer>) : PeerConnectionPort {
         override var onIceCandidate: ((String) -> Unit)? = null
-        override var onRemoteMedia: ((Any) -> Unit)? = null
+        override var onRemoteMedia: ((Any?) -> Unit)? = null
+        @Volatile private var attached: Local? = null
         override var onStateChange: (() -> Unit)? = null
         @Volatile private var remoteSet = false
 
@@ -194,9 +196,44 @@ class WebRtcCalls(private val context: Context, private val log: (String) -> Uni
                 (if (relayOnly) " (relay only)" else ""))
         }
 
-        init {
-            pc.addTrack(local.audio, listOf("kinclude"))
-            local.video?.let { pc.addTrack(it, listOf("kinclude")) }
+        override fun attach(local: LocalMedia?) { attached = local as Local?; apply(offering = false) }
+
+        /**
+         * Put the attached media on the connection's sections: the microphone on the
+         * first audio section and the camera on the first video one, both ways; the
+         * rest only receive. With nothing attached every section is inactive, so
+         * nothing goes either way. An offerer opens one audio and one video section
+         * of its own; an answerer only uses the other phone's, since sections it
+         * opened itself could not take the other phone's media.
+         */
+        private fun apply(offering: Boolean) {
+            val l = attached
+            val stream = listOf(STREAM)
+            if (offering) {
+                val kinds = pc.transceivers.filter { !it.isStopped }.map { it.mediaType }
+                val off = RtpTransceiver.RtpTransceiverDirection.INACTIVE
+                if (MediaStreamTrack.MediaType.MEDIA_TYPE_AUDIO !in kinds)
+                    pc.addTransceiver(MediaStreamTrack.MediaType.MEDIA_TYPE_AUDIO, RtpTransceiver.RtpTransceiverInit(off, stream))
+                if (MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO !in kinds)
+                    pc.addTransceiver(MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO, RtpTransceiver.RtpTransceiverInit(off, stream))
+            }
+            var mic = false; var cam = false
+            for (t in pc.transceivers) {
+                if (t.isStopped) continue
+                val track: MediaStreamTrack? = when (t.mediaType) {
+                    MediaStreamTrack.MediaType.MEDIA_TYPE_AUDIO -> if (!mic) { mic = true; l?.audio } else null
+                    MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO -> if (!cam) { cam = true; l?.video } else null
+                    else -> null
+                }
+                t.sender.setTrack(track, false)
+                // KithMoot's Android app needs the stream id in the description to show what is sent.
+                if (track != null) runCatching { t.sender.setStreams(stream) }
+                t.direction = when {
+                    l == null -> RtpTransceiver.RtpTransceiverDirection.INACTIVE
+                    track != null -> RtpTransceiver.RtpTransceiverDirection.SEND_RECV
+                    else -> RtpTransceiver.RtpTransceiverDirection.RECV_ONLY
+                }
+            }
         }
 
         private suspend fun create(offer: Boolean): String = suspendCancellableCoroutine { k ->
@@ -221,8 +258,8 @@ class WebRtcCalls(private val context: Context, private val log: (String) -> Uni
             if (local) pc.setLocalDescription(observer, desc) else pc.setRemoteDescription(observer, desc)
         }
 
-        override suspend fun createOffer() = create(offer = true)
-        override suspend fun createAnswer() = create(offer = false)
+        override suspend fun createOffer(): String { apply(offering = true); return create(offer = true) }
+        override suspend fun createAnswer(): String { apply(offering = false); return create(offer = false) }
         override suspend fun setLocal(type: String, sdp: String) = set(true, type, sdp)
         override suspend fun setRemote(type: String, sdp: String) { set(false, type, sdp); remoteSet = true; remote = sdp }
         @Volatile private var remote: String? = null
@@ -247,6 +284,7 @@ class WebRtcCalls(private val context: Context, private val log: (String) -> Uni
     }
 
     companion object {
+        private const val STREAM = "kinclude"
         fun ice(line: String): IceServer = parseIceLine(line)
     }
 }

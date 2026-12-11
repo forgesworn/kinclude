@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { liveCalls, RoomCall, type CallEnvironment, type CallOptions, type PeerConnectionLike, type StreamLike, type TrackLike } from '../src/call.js'
+import { liveCalls, RoomCall, type CallEnvironment, type CallOptions, type PeerConnectionLike, type StreamLike, type TrackLike, type TransceiverLike } from '../src/call.js'
 import { CALL_BELL_KIND, decodeCallBell, decodeSignal, encodeCallBell, encodeSignal, ringFromBells, SIGNAL_WRAP_KIND } from '../src/call-wire.js'
 import { decodeRosterEntry, encodeRosterEntry, ROSTER_KIND } from '../src/roster.js'
 import { KINDS } from '@forgesworn/fold-kit'
@@ -20,51 +20,78 @@ class FakeStream implements StreamLike {
 const registry = new Map<string, FakePC>()
 let nextId = 0
 
+class FakeTransceiver implements TransceiverLike {
+  track: TrackLike | null = null
+  constructor(readonly kind: string, public direction: string) {}
+  readonly sender = { replaceTrack: async (t: TrackLike | null) => { this.track = t } }
+  get receiver() { return { track: { kind: this.kind } } }
+}
+
 class FakePC implements PeerConnectionLike {
   readonly id = `pc${nextId++}`
   localDescription: { type: string; sdp: string } | null = null
-  remoteDescription: unknown = null
+  remoteDescription: { type: string; sdp?: string } | null = null
+  signalingState = 'stable'
   connectionState = 'new'
   onicecandidate: PeerConnectionLike['onicecandidate'] = null
   ontrack: PeerConnectionLike['ontrack'] = null
   onconnectionstatechange: (() => void) | null = null
-  local: StreamLike | undefined
+  transceivers: FakeTransceiver[] = []
+  /** What this side's last offer or answer said it sends. */
+  committed: StreamLike | undefined
   other: FakePC | undefined
   closed = false
+  private made = 0
+  private shown: StreamLike | undefined
   constructor() { registry.set(this.id, this) }
-  addTrack(_t: TrackLike, s: StreamLike) { this.local = s }
-  async createOffer() { return { type: 'offer', sdp: `offer:${this.id}` } }
-  async createAnswer() { return { type: 'answer', sdp: `answer:${this.id}` } }
+  addTransceiver(kind: 'audio' | 'video', init: { direction: string }) { const t = new FakeTransceiver(kind, init.direction); this.transceivers.push(t); return t }
+  getTransceivers() { return this.transceivers }
+  private sends(): StreamLike | undefined {
+    const t = this.transceivers.filter((x) => x.track && x.direction === 'sendrecv')
+    return t.length ? new FakeStream((t[0]!.track as TrackLike & { owner?: string }).owner ?? '?', t.map((x) => x.track!)) : undefined
+  }
+  async createOffer() { this.committed = this.sends(); return { type: 'offer', sdp: `offer:${this.id}:${this.made++}` } }
+  async createAnswer() { this.committed = this.sends(); return { type: 'answer', sdp: `answer:${this.id}:${this.made++}` } }
   async setLocalDescription(d: { type: string; sdp?: string }) {
+    if (d.type === 'rollback') { this.signalingState = 'stable'; this.localDescription = null; return }
     this.localDescription = { type: d.type, sdp: d.sdp! }
+    this.signalingState = d.type === 'offer' ? 'have-local-offer' : 'stable'
     queueMicrotask(() => this.onicecandidate?.({ candidate: { toJSON: () => ({ candidate: `cand:${this.id}` }) } }))
   }
   async setRemoteDescription(d: { type: string; sdp?: string }) {
+    if (d.type === 'offer' && this.signalingState !== 'stable') throw new Error('an offer while one of ours is out')
+    if (d.type === 'answer' && this.signalingState !== 'have-local-offer') throw new Error('an answer with no offer out')
     this.remoteDescription = d
     const other = registry.get(d.sdp!.split(':')[1]!)
     if (!other) throw new Error('unknown sdp')
     this.other = other
+    // An answerer takes the offerer's sections, as a real connection does.
+    if (d.type === 'offer') for (const t of other.transceivers) if (!this.transceivers.some((x) => x.kind === t.kind)) this.transceivers.push(new FakeTransceiver(t.kind, 'recvonly'))
+    this.signalingState = d.type === 'offer' ? 'have-remote-offer' : 'stable'
     if (d.type === 'answer') { this.link(); other.link() }
   }
   async addIceCandidate() {}
+  /** Connected once an answer lands; media flows only while both ends' descriptions send it. */
   link() {
-    if (this.connectionState === 'connected' || !this.other) return
-    this.connectionState = 'connected'
-    this.ontrack?.({ track: this.other.local!.getTracks()[0]!, streams: [this.other.local!] })
-    this.onconnectionstatechange?.()
+    const o = this.other!
+    const media = this.committed && o.committed ? o.committed : undefined
+    if (media !== this.shown) { this.shown = media; if (media) this.ontrack?.({ track: media.getTracks()[0]!, streams: [media] }) }
+    if (this.connectionState !== 'connected') { this.connectionState = 'connected'; this.onconnectionstatechange?.() }
   }
   close() { this.closed = true; this.connectionState = 'closed' }
 }
 
-function env(owner: string): CallEnvironment & { asked: Array<{ audio: boolean; video: boolean }> } {
+function env(owner: string): CallEnvironment & { asked: Array<{ audio: boolean; video: boolean }>; pcs: FakePC[] } {
   const asked: Array<{ audio: boolean; video: boolean }> = []
+  const pcs: FakePC[] = []
   return {
     asked,
-    createPeerConnection: () => new FakePC(),
+    pcs,
+    createPeerConnection: () => { const pc = new FakePC(); pcs.push(pc); return pc },
     async getUserMedia(c) {
       asked.push(c)
-      const tracks: TrackLike[] = [{ kind: 'audio', enabled: true, stop() {} }]
-      if (c.video) tracks.push({ kind: 'video', enabled: true, stop() {} })
+      const tracks = [{ kind: 'audio', enabled: true, owner, stop() {} }] as Array<TrackLike & { owner: string }>
+      if (c.video) tracks.push({ kind: 'video', enabled: true, owner, stop() {} })
       return new FakeStream(owner, tracks)
     },
   }
@@ -88,8 +115,13 @@ function bells(relay: MemoryRelay, room: KincludeRoom) {
     .filter((b) => b !== null)
 }
 
+/** Settle until both calls show each other, or give up: a first silent contact renegotiates once it carries a call. */
+async function both(relay: MemoryRelay, rooms: KincludeRoom[], a: RoomCall, b: RoomCall) {
+  for (let i = 0; i < 40 && !(remoteOwners(a).length === 1 && remoteOwners(b).length === 1); i++) await settle(relay, rooms)
+}
+
 function remoteOwners(call: RoomCall): string[] {
-  return call.peers().filter((p) => p.connection === 'connected').map((p) => (p.stream as FakeStream).owner).sort()
+  return call.peers().filter((p) => p.connection === 'connected' && p.stream).map((p) => (p.stream as FakeStream).owner).sort()
 }
 
 describe('calls', () => {
@@ -116,7 +148,7 @@ describe('calls', () => {
 
     dadCall.watch()
     await dadCall.join({ video: true })
-    await settle(h.relay, h.rooms)
+    await both(h.relay, h.rooms, samCall, dadCall)
     expect(dadCall.id).toBe(samCall.id)
     expect(remoteOwners(samCall)).toEqual(['Dad'])
     expect(remoteOwners(dadCall)).toEqual(['Sam'])
@@ -160,7 +192,9 @@ describe('calls', () => {
     // Dad's phone sends Sam an offer before Sam's phone has seen Dad in the roster.
     const dad = h.dadRoom.callContext()
     const pc = new FakePC()
-    pc.local = new FakeStream('Dad', [{ kind: 'audio', enabled: true, stop() {} }])
+    const mic = pc.addTransceiver('audio', { direction: 'sendrecv' })
+    await mic.sender.replaceTrack({ kind: 'audio', enabled: true, owner: 'Dad', stop() {} } as TrackLike)
+    await pc.createOffer()
     await dad.transport.publish(encodeSignal({ deviceSk: dad.deviceSk, recipient: h.samRoom.device, now: now(), body: { type: 'offer', roomId: dad.roomId, sdp: `offer:${pc.id}` } }))
     await settle(h.relay, h.rooms)
     expect(samCall.peers()).toEqual([])
@@ -195,7 +229,7 @@ describe('calls', () => {
     await samCall.join({ video: true })
     await settle(h.relay, h.rooms)
     await mumCall.join({ video: false })
-    await settle(h.relay, h.rooms)
+    await both(h.relay, h.rooms, samCall, mumCall)
     expect(samCall.onCall().map((p) => p.participant)).toEqual([h.mum.pk])
     expect(remoteOwners(samCall)).toEqual(['Mum'])
     expect(h.samRoom.view().call?.on.map((o) => o.participant).sort()).toEqual([h.mum.pk, h.sam.pk].sort())
@@ -209,13 +243,48 @@ describe('calls', () => {
     await samCall.close()
   })
 
+  it('an open room connects silently, as KithMoot does, and carries media only on the call', async () => {
+    const h = await household(1)
+    const samEnv = env('Sam'), dadEnv = env('Dad')
+    const samCall = new RoomCall(h.samRoom, samEnv, { lookMs: 200, politeOfferMs: 300 })
+    const dadCall = new RoomCall(h.dadRoom, dadEnv, { lookMs: 200, politeOfferMs: 300 })
+    const closeSam = samCall.open()
+    const closeDad = dadCall.open()
+    const until = async (done: () => boolean) => { for (let i = 0; i < 40 && !done(); i++) await settle(h.relay, h.rooms) }
+    await until(() => samEnv.pcs.some((p) => p.connectionState === 'connected'))
+    expect(samEnv.pcs.filter((p) => p.connectionState === 'connected')).toHaveLength(1)
+    expect([...samEnv.pcs, ...dadEnv.pcs].every((p) => !p.committed)).toBe(true)
+    expect(samCall.peers()).toEqual([])
+
+    await samCall.join({ video: false })
+    await settle(h.relay, h.rooms)
+    // Sam is on the call and Dad is not: nothing goes to Dad.
+    expect(dadEnv.pcs.every((p) => !p.committed)).toBe(true)
+
+    await dadCall.join({ video: false })
+    await both(h.relay, h.rooms, samCall, dadCall)
+    expect(remoteOwners(samCall)).toEqual(['Dad'])
+    expect(remoteOwners(dadCall)).toEqual(['Sam'])
+
+    await dadCall.leave()
+    await until(() => remoteOwners(samCall).length === 0)
+    expect(remoteOwners(samCall)).toEqual([])
+    expect(dadEnv.pcs.filter((p) => !p.closed).every((p) => !p.committed)).toBe(true)
+    expect(dadEnv.pcs.filter((p) => p.connectionState === 'connected')).toHaveLength(1)
+
+    closeDad()
+    expect(dadEnv.pcs.every((p) => p.closed)).toBe(true)
+    closeSam()
+    await samCall.close()
+    await dadCall.close()
+  })
+
   it('two people starting at once end up on one call', async () => {
     const h = await household(1)
     const samCall = call(h.samRoom, 'Sam')
     const dadCall = call(h.dadRoom, 'Dad')
     await Promise.all([samCall.join({ video: false }), dadCall.join({ video: false })])
-    await settle(h.relay, h.rooms)
-    await settle(h.relay, h.rooms)
+    await both(h.relay, h.rooms, samCall, dadCall)
     expect(samCall.id).toBe(dadCall.id)
     expect(remoteOwners(samCall)).toEqual(['Dad'])
     expect(remoteOwners(dadCall)).toEqual(['Sam'])

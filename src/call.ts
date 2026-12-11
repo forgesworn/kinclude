@@ -43,8 +43,21 @@ export interface StreamLike {
   getTracks(): TrackLike[]
 }
 
+export interface SenderLike {
+  replaceTrack(track: TrackLike | null): Promise<void>
+  setStreams?(...streams: StreamLike[]): void
+}
+
+export interface TransceiverLike {
+  direction: string
+  readonly stopped?: boolean
+  readonly sender: SenderLike
+  readonly receiver: { readonly track: { readonly kind: string } }
+}
+
 export interface PeerConnectionLike {
-  addTrack(track: TrackLike, stream: StreamLike): unknown
+  addTransceiver(kind: 'audio' | 'video', init: { direction: string; streams?: StreamLike[] }): TransceiverLike
+  getTransceivers(): TransceiverLike[]
   createOffer(): Promise<{ type: string; sdp?: string }>
   createAnswer(): Promise<{ type: string; sdp?: string }>
   setLocalDescription(d: { type: string; sdp?: string }): Promise<void>
@@ -52,7 +65,8 @@ export interface PeerConnectionLike {
   addIceCandidate(c: unknown): Promise<void>
   close(): void
   readonly localDescription: { type: string; sdp: string } | null
-  readonly remoteDescription: unknown
+  readonly remoteDescription: { type: string; sdp?: string } | null
+  readonly signalingState: string
   readonly connectionState: string
   onicecandidate: ((e: { candidate: { toJSON(): unknown } | null }) => void) | null
   ontrack: ((e: { track: TrackLike; streams: readonly StreamLike[] }) => void) | null
@@ -100,6 +114,12 @@ interface Peer {
   stream: StreamLike | undefined
   pendingIce: unknown[]
   offered: boolean
+  /** Whether this device's media goes on this connection: both on the same call. */
+  sending: boolean
+  /** A change to what this connection carries, waiting for the negotiation in hand. */
+  renegotiate: boolean
+  /** The other device's newest roster entry seen, by time. */
+  heard: number
   offerIn?: string
   answerOut?: string
   offerOut?: string
@@ -129,6 +149,8 @@ export class RoomCall {
   private unwatchSignals: (() => void) | undefined
   private unwatchRoom: (() => void) | undefined
   private releaseRoster: (() => void) | undefined
+  private opens = 0
+  private releaseOpen: (() => void) | undefined
   private timer: ReturnType<typeof setInterval> | undefined
 
   constructor(room: KincludeRoom, env: CallEnvironment, opts: CallOptions = {}) {
@@ -150,6 +172,47 @@ export class RoomCall {
     if (!this.unwatchRoom) this.unwatchRoom = this.room.subscribe(() => this.onRoomChange())
   }
 
+  /**
+   * The room is on screen. Until the returned function is called this device
+   * shows as here, as a KithMoot device sees it, and keeps a silent
+   * connection to every device present that the room admits, as KithMoot's
+   * own clients do. Nothing is sent or received on it until both ends are on
+   * the same call.
+   */
+  open(): () => void {
+    if (this.opens++ === 0) {
+      this.watch()
+      this.releaseOpen = this.room.roster.hold()
+      this.startMesh()
+      void this.reconcile()
+    }
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      if (--this.opens === 0) {
+        this.releaseOpen?.(); this.releaseOpen = undefined
+        if (this.status === 'idle') this.stopMesh()
+      }
+    }
+  }
+
+  /** Not while joining: nothing is signalled before the join is recorded. */
+  private meshing(): boolean { return this.opens > 0 || this.status === 'on' }
+
+  private startMesh(): void {
+    if (this.unwatchSignals) return
+    const ctx = this.ctx()
+    this.unwatchSignals = ctx.transport.subscribe([{ kinds: [SIGNAL_WRAP_KIND], '#p': [ctx.device] }], (e) => void this.onSignal(e))
+  }
+
+  private stopMesh(): void {
+    this.unwatchSignals?.(); this.unwatchSignals = undefined
+    for (const p of this.peerMap.values()) this.closePeer(p)
+    this.peerMap.clear()
+    this.pendingOffers.clear()
+  }
+
   /** Devices on calls here now, as the roster shows them, readers only. */
   private onCalls(): Present[] {
     const readers = this.ctx().readers
@@ -165,9 +228,10 @@ export class RoomCall {
     }))
   }
 
+  /** The call's own connections; the silent ones to people not on it are not the call's. */
   peers(): CallPeer[] {
     const present = new Map(this.room.roster.present().map((p) => [p.entry.device, p]))
-    return [...this.peerMap.values()].map((p) => ({
+    return [...this.peerMap.values()].filter((p) => p.sending).map((p) => ({
       device: p.device, participant: p.participant, connection: p.pc.connectionState, stream: p.stream,
       video: present.get(p.device)?.entry.tracks.some((t) => t.role === 'camera') ?? false,
     }))
@@ -218,8 +282,7 @@ export class RoomCall {
       throw err
     }
     this.status = 'on'
-    const ctx = this.ctx()
-    this.unwatchSignals = ctx.transport.subscribe([{ kinds: [SIGNAL_WRAP_KIND], '#p': [ctx.device] }], (e) => void this.onSignal(e))
+    this.startMesh()
     await this.room.roster.set({ id: this.id, since: this.since }, this.tracks())
     await this.bell(true)
     this.timer = setInterval(() => { void this.reconcile(); this.changed() }, this.opts.heartbeatMs ?? 30_000)
@@ -241,8 +304,6 @@ export class RoomCall {
 
   private async switchTo(call: string): Promise<void> {
     if (this.status !== 'on' || call === this.id) return
-    for (const p of this.peerMap.values()) this.closePeer(p)
-    this.peerMap.clear()
     this.id = call
     await this.room.postCall(call, 'join', this.video)
     await this.room.roster.set({ id: call, since: this.since }, this.tracks())
@@ -250,12 +311,18 @@ export class RoomCall {
     this.changed()
   }
 
-  /** Who this device may be connected to now. */
+  /** Who this device keeps a connection to: every device present that the room admits, while it meshes. */
   private allowed(): Map<string, Present> {
     const out = new Map<string, Present>()
-    if (this.status !== 'on' || !this.id || !this.ctx().epoch) return out
-    for (const p of this.onCalls()) if (p.entry.call!.id === this.id) out.set(p.entry.device, p)
+    const ctx = this.ctx()
+    if (!this.meshing() || !ctx.epoch) return out
+    for (const p of this.room.roster.present()) if (ctx.readers.includes(p.entry.participant)) out.set(p.entry.device, p)
     return out
+  }
+
+  /** Media goes to a device only when both are on the same call. */
+  private sendsTo(p: Present | undefined): boolean {
+    return this.status === 'on' && !!this.id && p?.entry.call?.id === this.id
   }
 
   private closePeer(p: Peer): void {
@@ -276,7 +343,19 @@ export class RoomCall {
         this.peerMap.delete(device)
       }
     }
-    if (this.status !== 'on') return
+    if (!this.meshing()) return
+    for (const peer of [...this.peerMap.values()]) {
+      // The other device announced itself again, perhaps only now listening: an unanswered offer goes again at once.
+      const at = allowed.get(peer.device)?.entry.updatedAt ?? 0
+      if (at > peer.heard) {
+        const first = peer.heard === 0
+        peer.heard = at
+        if (!first && peer.offerOut && peer.pc.signalingState === 'have-local-offer') void this.send(peer.device, { type: 'offer', sdp: peer.offerOut })
+      }
+      // What each connection carries follows who is on this device's call.
+      const want = this.sendsTo(allowed.get(peer.device))
+      if (want !== peer.sending) { peer.sending = want; await this.renegotiate(peer) }
+    }
     const me = this.ctx().device
     const now = this.ctx().now()
     for (const [d, w] of this.pendingOffers) if (now - w.at > SIGNAL_STALE_SECONDS) this.pendingOffers.delete(d)
@@ -296,8 +375,10 @@ export class RoomCall {
 
   private makePeer(device: string, participant: string): Peer {
     const pc = this.env.createPeerConnection({ iceServers: this.opts.iceServers ?? [] })
-    const peer: Peer = { device, participant, pc, stream: undefined, pendingIce: [], offered: false }
-    for (const track of this.local?.getTracks() ?? []) pc.addTrack(track, this.local!)
+    const peer: Peer = {
+      device, participant, pc, stream: undefined, pendingIce: [], offered: false, renegotiate: false, heard: 0,
+      sending: this.sendsTo(this.room.roster.present().find((p) => p.entry.device === device)),
+    }
     pc.onicecandidate = (e) => {
       if (e.candidate) void this.send(device, { type: 'ice', candidate: JSON.stringify(e.candidate.toJSON()) })
     }
@@ -323,9 +404,50 @@ export class RoomCall {
     await ctx.transport.publish(encodeSignal({ deviceSk: ctx.deviceSk, recipient: device, now: ctx.now(), body: { ...body, roomId: this.signalRoom(device) } }))
   }
 
+  /**
+   * Put this device's media on the connection's sections, or take it off: the
+   * microphone on the first audio section and the camera on the first video
+   * one, both ways, the rest receive only; with nothing to send every section
+   * is inactive, so nothing comes back either. An offerer opens one audio and
+   * one video section of its own; an answerer uses only the other device's.
+   */
+  private async applyMedia(peer: Peer, offering: boolean): Promise<void> {
+    const local = peer.sending ? this.local : undefined
+    const kindOf = (t: TransceiverLike) => t.receiver.track.kind
+    if (offering) {
+      const kinds = peer.pc.getTransceivers().filter((t) => !t.stopped).map(kindOf)
+      if (!kinds.includes('audio')) peer.pc.addTransceiver('audio', { direction: 'inactive' })
+      if (!kinds.includes('video')) peer.pc.addTransceiver('video', { direction: 'inactive' })
+    }
+    const tracks = local?.getTracks() ?? []
+    const used = new Set<string>()
+    for (const t of peer.pc.getTransceivers()) {
+      if (t.stopped) continue
+      const kind = kindOf(t)
+      const track = used.has(kind) ? undefined : tracks.find((x) => x.kind === kind)
+      used.add(kind)
+      await t.sender.replaceTrack(track ?? null)
+      if (track && local) t.sender.setStreams?.(local)
+      t.direction = !local ? 'inactive' : track ? 'sendrecv' : 'recvonly'
+    }
+  }
+
+  /** Offer again, so the other device learns what this connection now carries. */
+  private async renegotiate(peer: Peer): Promise<void> {
+    if (!peer.offered && !peer.pc.remoteDescription) return // the first offer or answer will carry it
+    if (peer.pc.signalingState !== 'stable') { peer.renegotiate = true; return }
+    peer.renegotiate = false
+    await this.sendOffer(peer).catch(() => {})
+  }
+
   private async offer(peer: Peer): Promise<void> {
     if (peer.offered) return
     peer.offered = true
+    await this.sendOffer(peer)
+  }
+
+  private async sendOffer(peer: Peer): Promise<void> {
+    await this.applyMedia(peer, true)
     const offer = await peer.pc.createOffer()
     await peer.pc.setLocalDescription(offer)
     const sdp = peer.pc.localDescription?.sdp ?? offer.sdp ?? ''
@@ -335,7 +457,7 @@ export class RoomCall {
     let wait = 1_000
     const again = () => {
       peer.resend = setTimeout(() => {
-        if (peer.pc.localDescription?.type !== 'offer' || peer.pc.remoteDescription || peer.offerOut !== sdp || this.peerMap.get(peer.device) !== peer) return
+        if (peer.pc.signalingState !== 'have-local-offer' || peer.offerOut !== sdp || this.peerMap.get(peer.device) !== peer) return
         void this.send(peer.device, { type: 'offer', sdp })
         wait = Math.min(wait * 2, 8_000)
         again()
@@ -353,24 +475,28 @@ export class RoomCall {
     if (before && before !== sdpSession(sdp)) {
       this.closePeer(peer)
       this.peerMap.delete(peer.device)
+      const sending = peer.sending
       peer = this.makePeer(peer.device, peer.participant)
+      peer.sending = sending
     }
-    if (peer.pc.localDescription?.type === 'offer' && !peer.pc.remoteDescription) {
+    if (peer.pc.signalingState === 'have-local-offer') {
       // Offers crossed: the lower device is polite and gives way; the other keeps its own.
       if (this.ctx().device > peer.device) return
-      this.closePeer(peer)
-      this.peerMap.delete(peer.device)
-      peer = this.makePeer(peer.device, peer.participant)
+      await peer.pc.setLocalDescription({ type: 'rollback' })
+      if (peer.resend) clearTimeout(peer.resend)
+      peer.renegotiate = true // what our own offer would have said still needs saying
     }
     if (peer.politeWait) clearTimeout(peer.politeWait)
     await peer.pc.setRemoteDescription({ type: 'offer', sdp })
     await this.flushIce(peer)
+    await this.applyMedia(peer, false)
     const answer = await peer.pc.createAnswer()
     await peer.pc.setLocalDescription(answer)
     const out = peer.pc.localDescription?.sdp ?? answer.sdp ?? ''
     peer.offerIn = sdp
     peer.answerOut = out
     await this.send(peer.device, { type: 'answer', sdp: out })
+    if (peer.renegotiate) await this.renegotiate(peer)
   }
 
   private async flushIce(peer: Peer): Promise<void> {
@@ -393,10 +519,11 @@ export class RoomCall {
     try {
       if (s.body.type === 'offer') await this.onOffer(peer, s.body.sdp!)
       else if (s.body.type === 'answer') {
-        if (peer.pc.localDescription?.type !== 'offer' || peer.pc.remoteDescription) return
+        if (peer.pc.signalingState !== 'have-local-offer') return
         if (peer.resend) clearTimeout(peer.resend)
         await peer.pc.setRemoteDescription({ type: 'answer', sdp: s.body.sdp! })
         await this.flushIce(peer)
+        if (peer.renegotiate) await this.renegotiate(peer)
       } else if (s.body.type === 'ice') {
         const candidate = JSON.parse(s.body.candidate!) as unknown
         if (peer.pc.remoteDescription) await peer.pc.addIceCandidate(candidate).catch(() => {})
@@ -441,14 +568,13 @@ export class RoomCall {
     const call = this.id
     if (this.timer) clearInterval(this.timer)
     this.timer = undefined
-    this.unwatchSignals?.()
-    this.unwatchSignals = undefined
-    for (const p of this.peerMap.values()) this.closePeer(p)
-    this.peerMap.clear()
-    this.pendingOffers.clear()
-    this.stopLocal()
     const wasOn = this.status === 'on'
     this.status = 'idle'
+    // Still in the room: the connections stay, carrying nothing. Gone from it: they close.
+    if (this.opens > 0) {
+      for (const p of [...this.peerMap.values()]) if (p.sending) { p.sending = false; await this.renegotiate(p).catch(() => {}) }
+    } else this.stopMesh()
+    this.stopLocal()
     this.ended = reason
     this.changed()
     if (wasOn && call) {
@@ -464,6 +590,8 @@ export class RoomCall {
   /** Stop listening altogether: leave the call if on it. */
   async close(): Promise<void> {
     await this.leave()
+    this.stopMesh()
+    this.releaseOpen?.(); this.releaseOpen = undefined; this.opens = 0
     this.unwatchRoom?.()
     this.unwatchRoom = undefined
   }

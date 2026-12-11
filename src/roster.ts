@@ -185,14 +185,27 @@ export class RoomRoster {
     this.sub = { id: e.id, stop }
   }
 
-  private async announce(reply = false, left = false): Promise<void> {
+  private lastSent = 0
+  private sending: Promise<void> = Promise.resolve()
+
+  /** Publish this device's entry. The newest entry wins, by time, so two in one second could
+   *  arrive the wrong way round and the old one win: each is stamped at least a second after
+   *  the one before, and they go out in order. */
+  private announce(reply = false, left = false): Promise<void> {
+    this.sending = this.sending.then(() => this.publishEntry(reply, left)).catch(() => {})
+    return this.sending
+  }
+
+  private async publishEntry(reply: boolean, left: boolean): Promise<void> {
     const e = this.opts.epoch()
     const credential = this.opts.credential()
     if (!e || !credential) return
+    const at = Math.max(this.opts.now(), this.lastSent + 1)
+    this.lastSent = at
     const entry: RosterEntry = {
       participant: this.opts.participant, device: this.opts.device, credential,
       ...(this.opts.name ? { name: this.opts.name } : {}),
-      tracks: left ? [] : this.tracks, claims: {}, updatedAt: this.opts.now(),
+      tracks: left ? [] : this.tracks, claims: {}, updatedAt: at,
       ...(reply ? { reply: true as const } : {}), ...(left ? { left: true as const } : {}),
       spryKey: this.spryKey, ...(this.call && !left ? { call: this.call } : {}),
     }

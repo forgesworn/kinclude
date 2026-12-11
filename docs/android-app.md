@@ -66,6 +66,10 @@ in the same plain words as the site, and nowhere else.
   (protocol §8), so a family room's call reaches a KithMoot app in it, and
   a KithMoot room's call reaches Kinclude. A call answered in either app
   stops the person's other phones ringing.
+- **Being in a room.** A phone shows as here only while the room is on
+  screen with Kinclude in front, or while it is on the room's call. Then,
+  as KithMoot's apps do, it keeps a silent connection to the others here:
+  nothing is sent or played until both are on the call.
 - **Call servers** are never a default. A person types one in, or pairs
   the phone with a Spry call server by the link its owner gives them
   (Family → Call servers). The room's own phone may share it with the room.

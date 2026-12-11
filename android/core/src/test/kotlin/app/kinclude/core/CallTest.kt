@@ -24,7 +24,12 @@ class CallTest {
         override fun stop() {}
     }
 
-    private inner class FakePc(val local: FakeLocal, var servers: List<IceServer>) : PeerConnectionPort {
+    private inner class FakePc(var servers: List<IceServer>) : PeerConnectionPort {
+        /** What this phone would send, and what its last offer or answer said it sends. */
+        var attached: FakeLocal? = null
+        var committed: FakeLocal? = null
+        private var shown: Any? = null
+        override fun attach(local: LocalMedia?) { attached = local as FakeLocal? }
         val id = "pc${ids.incrementAndGet()}"
         var other: FakePc? = null
         override var signaling = "stable"
@@ -37,13 +42,13 @@ class CallTest {
         override var remoteSdp: String? = null
         override var state = "new"
         override var onIceCandidate: ((String) -> Unit)? = null
-        override var onRemoteMedia: ((Any) -> Unit)? = null
+        override var onRemoteMedia: ((Any?) -> Unit)? = null
         override var onStateChange: (() -> Unit)? = null
         init { registry[id] = this }
         // Like real ones, each description differs (an ICE restart brings new credentials).
         private var made = 0
-        override suspend fun createOffer() = "offer:$id:${made++}"
-        override suspend fun createAnswer() = "answer:$id:${made++}"
+        override suspend fun createOffer(): String { committed = attached; return "offer:$id:${made++}" }
+        override suspend fun createAnswer(): String { committed = attached; return "answer:$id:${made++}" }
         override suspend fun setLocal(type: String, sdp: String) {
             signaling = if (type == "offer") "have-local-offer" else "stable"
             onIceCandidate?.invoke("{\"candidate\":\"cand:$id\"}")
@@ -58,10 +63,13 @@ class CallTest {
             if (type == "answer") { link(); other!!.link() }
         }
         override suspend fun addIceCandidate(json: String) {}
+        /** Connected once an answer lands; media flows only while both ends' descriptions send it. */
         fun link() {
+            val o = other!!
+            val media = if (committed != null && o.committed != null) o.committed!!.owner else null
+            if (media != shown) { shown = media; onRemoteMedia?.invoke(media) }
             if (state == "connected") return
             state = "connected"
-            onRemoteMedia?.invoke(other!!.local.owner)
             onStateChange?.invoke()
         }
         override fun close() { state = "closed" }
@@ -71,15 +79,19 @@ class CallTest {
         val asked = ArrayList<Boolean>()
         override suspend fun startLocal(video: Boolean): LocalMedia { asked += video; return FakeLocal(owner) }
         val pcs = ArrayList<FakePc>()
-        override fun createPeerConnection(iceServers: List<IceServer>, local: LocalMedia): PeerConnectionPort =
-            FakePc(local as FakeLocal, iceServers).also { pcs += it }
+        override fun createPeerConnection(iceServers: List<IceServer>, local: LocalMedia?): PeerConnectionPort =
+            FakePc(iceServers).also { it.attach(local); pcs += it }
     }
 
     private fun call(room: CallRoom, env: CallEnvironment, servers: List<IceServer> = emptyList(), heartbeatMs: Long = 30_000) =
         RoomCall(room, env, servers, heartbeatMs, lookMs = 200, politeOfferMs = 300)
 
     private suspend fun settle(h: TestHousehold) { repeat(3) { quiet(h.relay, h.rooms); delay(30) } }
-    private suspend fun connectedTo(call: RoomCall) = call.peers().filter { it.connection == "connected" }.map { it.media as String }.sorted()
+    /** Settle until [done], or give up after a while: a first silent contact renegotiates once it carries a call. */
+    private suspend fun settleUntil(h: TestHousehold, done: suspend () -> Boolean) { repeat(40) { if (done()) return; settle(h) } }
+    private suspend fun both(h: TestHousehold, a: RoomCall, b: RoomCall) =
+        settleUntil(h) { connectedTo(a).size == 1 && connectedTo(b).size == 1 }
+    private suspend fun connectedTo(call: RoomCall) = call.peers().filter { it.connection == "connected" && it.media != null }.map { it.media as String }.sorted()
 
     @Test fun twoPeopleCallAndTheJoinGoesFirst() = runBlocking {
         val h = household(Tier.FIRST_MESSAGES)
@@ -97,7 +109,7 @@ class CallTest {
         assertEquals(listOf(h.sam.pk), h.dadRoom.view().call!!.on.map { it.participant })
 
         dadCall.join(withVideo = true)
-        settle(h)
+        both(h, samCall, dadCall)
         assertEquals(samCall.id, dadCall.id)
         assertEquals(listOf("Dad"), connectedTo(samCall))
         assertEquals(listOf("Sam"), connectedTo(dadCall))
@@ -112,7 +124,7 @@ class CallTest {
         val samCall = call(h.samRoom, FakeEnv("Sam"), heartbeatMs = 400)
         val dadCall = call(h.dadRoom, FakeEnv("Dad"), heartbeatMs = 3_600_000)
         samCall.join(withVideo = false); settle(h)
-        dadCall.join(withVideo = false); settle(h)
+        dadCall.join(withVideo = false); both(h, samCall, dadCall)
         assertEquals(listOf("Dad"), connectedTo(samCall))
         // Dad's presence stops arriving (a relay is rate-limiting) while the call itself is fine.
         Clock.t += ROSTER_STALE_SECONDS - 10
@@ -131,7 +143,7 @@ class CallTest {
         val samCall = call(h.samRoom, samEnv, first)
         val dadCall = call(h.dadRoom, dadEnv)
         samCall.join(withVideo = false); settle(h)
-        dadCall.join(withVideo = false); settle(h)
+        dadCall.join(withVideo = false); both(h, samCall, dadCall)
         assertEquals(listOf("Dad"), connectedTo(samCall))
         val sams = samEnv.pcs.single(); val dads = dadEnv.pcs.single()
         assertEquals(first, sams.servers)
@@ -151,7 +163,7 @@ class CallTest {
         val samCall = call(h.samRoom, samEnv)
         val dadCall = call(h.dadRoom, dadEnv)
         samCall.join(withVideo = false); settle(h)
-        dadCall.join(withVideo = false); settle(h)
+        dadCall.join(withVideo = false); both(h, samCall, dadCall)
         val fresh = listOf(IceServer("turn:node.example:3478", "1300:a", "y"))
         coroutineScope {
             launch { samCall.updateIceServers(fresh) }
@@ -206,7 +218,7 @@ class CallTest {
             launch { samCall.join(withVideo = false) }
             launch { dadCall.join(withVideo = false) }
         }
-        settle(h); settle(h)
+        both(h, samCall, dadCall)
         assertEquals(samCall.id, dadCall.id)
         assertEquals(listOf("Dad"), connectedTo(samCall))
         samCall.close(); dadCall.close(); h.close()
@@ -236,7 +248,7 @@ class CallTest {
         samCall.join(withVideo = false); settle(h)
         assertEquals(h.sam.pk, h.dadRoom.view().ringing?.from)
         assertNull("nobody rings for their own call", h.samRoom.view().ringing)
-        dadCall.join(withVideo = false); settle(h)
+        dadCall.join(withVideo = false); both(h, samCall, dadCall)
         assertNull("Dad answered, so Dad's phones stop", h.dadRoom.view().ringing)
         val bells = h.relay.log.filter { it.kind == dev.forgesworn.kithmoot.protocol.KIND_CALL_BELL }
         assertEquals(2, bells.size)
@@ -252,10 +264,43 @@ class CallTest {
         val samCall = call(h.samRoom, FakeEnv("Sam"))
         val dadCall = call(h.dadRoom, FakeEnv("Dad"))
         samCall.join(withVideo = false); settle(h)
-        dadCall.join(withVideo = false); settle(h)
+        dadCall.join(withVideo = false); both(h, samCall, dadCall)
         assertEquals(listOf("Dad"), connectedTo(samCall))
         assertEquals(listOf("Sam"), connectedTo(dadCall))
         samCall.close(); dadCall.close(); h.close()
+    }
+
+    /** KithMoot's app connects to everyone in a room, on a call or not. Kinclude does the same while a
+     *  room is open, so the two agree, but nothing is sent or received until both ends are on the call. */
+    @Test fun anOpenRoomConnectsSilentlyAndCarriesMediaOnlyOnTheCall() = runBlocking {
+        val h = household(Tier.FIRST_MESSAGES)
+        val samEnv = FakeEnv("Sam"); val dadEnv = FakeEnv("Dad")
+        val samCall = call(h.samRoom, samEnv)
+        val dadCall = call(h.dadRoom, dadEnv)
+        val closeSam = samCall.open()
+        val closeDad = dadCall.open()
+        settle(h); settle(h)
+        fun silent(env: FakeEnv) = env.pcs.filter { it.state == "connected" }
+        assertEquals("open rooms connect", 1, silent(samEnv).size)
+        assertTrue("but carry nothing", (samEnv.pcs + dadEnv.pcs).all { it.committed == null })
+        assertEquals("and are not a call", emptyList<CallPeer>(), samCall.peers())
+
+        samCall.join(withVideo = false); settle(h)
+        assertTrue("Sam on the call sends Dad nothing: Dad is not on it", dadEnv.pcs.all { it.committed == null })
+        assertEquals(emptyList<String>(), connectedTo(samCall))
+
+        dadCall.join(withVideo = false); settle(h); settle(h)
+        assertEquals(listOf("Dad"), connectedTo(samCall))
+        assertEquals(listOf("Sam"), connectedTo(dadCall))
+
+        dadCall.leave(); settle(h); settle(h)
+        assertEquals("Dad left the call but not the room", emptyList<String>(), connectedTo(samCall))
+        assertTrue(dadEnv.pcs.filter { it.state != "closed" }.all { it.committed == null })
+        assertEquals("still connected, silently", 1, dadEnv.pcs.count { it.state == "connected" })
+
+        closeDad(); settle(h)
+        assertTrue("closing the room ends the connection", dadEnv.pcs.all { it.state == "closed" })
+        closeSam(); samCall.close(); dadCall.close(); h.close()
     }
 
     @Test fun theCallKithMootWouldPickWins() {

@@ -155,7 +155,7 @@ interface PeerConnectionPort {
     val state: String
     fun close()
     var onIceCandidate: ((String) -> Unit)?
-    var onRemoteMedia: ((Any) -> Unit)?
+    var onRemoteMedia: ((Any?) -> Unit)?
     var onStateChange: (() -> Unit)?
     /** The connection's negotiation state, in WebRTC's words: "stable",
      *  "have-local-offer", "have-remote-offer" and so on. */
@@ -170,6 +170,10 @@ interface PeerConnectionPort {
     suspend fun rollback() {}
     /** The other phone's description, as last set. */
     val remoteSdp: String? get() = null
+    /** What this phone sends on this connection: its media, or nothing, every
+     *  section inactive so nothing comes back either. Takes effect at the
+     *  next offer or answer. */
+    fun attach(local: LocalMedia?) {}
 }
 
 interface LocalMedia {
@@ -182,7 +186,7 @@ interface LocalMedia {
 
 interface CallEnvironment {
     suspend fun startLocal(video: Boolean): LocalMedia
-    fun createPeerConnection(iceServers: List<IceServer>, local: LocalMedia): PeerConnectionPort
+    fun createPeerConnection(iceServers: List<IceServer>, local: LocalMedia?): PeerConnectionPort
 }
 
 /** What a call needs from its room: a family room or a KithMoot room. */
@@ -246,6 +250,12 @@ class RoomCall(
     private val scope = CoroutineScope(SupervisorJob() + engine)
     private class Peer(val device: String, val participant: String, var pc: PeerConnectionPort) {
         var media: Any? = null; var offered = false; val pendingIce = ArrayList<String>()
+        /** Whether this phone's media goes on this connection: both on the same call. */
+        var sending = false
+        /** A change to what this connection carries, waiting for the negotiation in hand to finish. */
+        var renegotiate = false
+        /** The other device's newest roster entry seen, by time. */
+        var heard = 0L
         var offerIn: String? = null; var answerOut: String? = null; var offerOut: String? = null
         var resend: Job? = null; var politeWait: Job? = null
     }
@@ -256,6 +266,8 @@ class RoomCall(
     private var unwatchRoom: (() -> Unit)? = null
     private var descriptors: Pair<String, () -> Unit>? = null
     private var releaseRoster: (() -> Unit)? = null
+    private var opens = 0
+    private var releaseOpen: (() -> Unit)? = null
     private var heartbeat: Job? = null
     private var rosterDevices: Set<String> = emptySet()
 
@@ -267,6 +279,52 @@ class RoomCall(
             if (unwatchRoom == null) unwatchRoom = room.subscribe { scope.launch { onRoomChange() } }
             watchDescriptors()
         }
+    }
+
+    /**
+     * The room is on screen, with Kinclude in front. Until the returned
+     * function is called this phone shows as here, as a KithMoot phone sees
+     * it, and keeps a silent connection to every device present that the
+     * room admits, as KithMoot's own app does. Nothing is sent or received
+     * on it until both ends are on the same call.
+     */
+    fun open(): () -> Unit {
+        scope.launch {
+            if (opens++ == 0) {
+                if (unwatchRoom == null) unwatchRoom = room.subscribe { scope.launch { onRoomChange() } }
+                watchDescriptors()
+                releaseOpen = room.roster.hold()
+                startMesh()
+                reconcile()
+            }
+        }
+        var released = false
+        return {
+            if (!released) {
+                released = true
+                scope.launch {
+                    if (--opens == 0) {
+                        releaseOpen?.invoke(); releaseOpen = null
+                        if (status == Status.IDLE) stopMesh()
+                    }
+                }
+            }
+        }
+    }
+
+    // Not while joining: nothing is signalled before the join is recorded.
+    private fun meshing() = opens > 0 || status == Status.ON
+
+    private fun startMesh() {
+        if (unwatchSignals != null) return
+        val c = ctx()
+        unwatchSignals = c.transport.subscribe(listOf(Filter.of(SIGNAL_WRAP_KIND, p = c.device)), { e -> scope.launch { onSignal(e) } })
+    }
+
+    private fun stopMesh() {
+        unwatchSignals?.invoke(); unwatchSignals = null
+        peers.values.forEach { close(it) }
+        peers.clear(); pendingOffers.clear()
     }
 
     /** Another member's call server, from the room's descriptors (kind 20465). */
@@ -307,7 +365,8 @@ class RoomCall(
 
     suspend fun peers(): List<CallPeer> = withContext(engine) {
         val present = room.roster.present().associateBy { it.entry.device }
-        peers.values.map { CallPeer(it.device, it.participant, present[it.device]?.entry?.tracks?.any { t -> t.role == "camera" } ?: false, it.pc.state, it.media) }
+        // The call's own connections; the silent ones to people not on it are not the call's.
+        peers.values.filter { it.sending }.map { CallPeer(it.device, it.participant, present[it.device]?.entry?.tracks?.any { t -> t.role == "camera" } ?: false, it.pc.state, it.media) }
     }
 
     private fun tracks(): List<TrackRef> {
@@ -344,8 +403,7 @@ class RoomCall(
             local?.stop(); local = null; status = Status.IDLE; id = null; releaseRoster?.invoke(); releaseRoster = null; changed(); throw t
         }
         status = Status.ON
-        val c = ctx()
-        unwatchSignals = c.transport.subscribe(listOf(Filter.of(SIGNAL_WRAP_KIND, p = c.device)), { e -> scope.launch { onSignal(e) } })
+        startMesh()
         room.roster.set(CallMembership(id!!, since), tracks())
         bell(joining = true)
         heartbeat = scope.launch { while (isActive) { delay(heartbeatMs); beat() } }
@@ -373,8 +431,6 @@ class RoomCall(
 
     private suspend fun switchTo(call: String) {
         if (status != Status.ON || call == id) return
-        peers.values.forEach { close(it) }
-        peers.clear()
         id = call
         room.recordCall(call, join = true, video = video)
         room.roster.set(CallMembership(call, since), tracks())
@@ -382,11 +438,15 @@ class RoomCall(
         changed()
     }
 
+    /** Who this phone keeps a connection to: every device present that the room admits, while it meshes. */
     private fun allowed(): Map<String, Present> {
-        val call = id
-        if (status != Status.ON || call == null || ctx().epoch == null) return emptyMap()
-        return onCalls().filter { it.entry.call?.id == call }.associateBy { it.entry.device }
+        val c = ctx()
+        if (!meshing() || c.epoch == null) return emptyMap()
+        return room.roster.present().filter { c.admits(it.entry.participant) }.associateBy { it.entry.device }
     }
+
+    /** Media goes to a device only when both are on the same call. */
+    private fun sendsTo(p: Present?): Boolean = status == Status.ON && id != null && p?.entry?.call?.id == id
 
     private fun close(peer: Peer) { peer.resend?.cancel(); peer.politeWait?.cancel(); peer.pc.close() }
 
@@ -398,7 +458,21 @@ class RoomCall(
         }
         val ok = allowed()
         peers.keys.filter { it !in ok }.forEach { peers.remove(it)?.let(::close) }
-        if (status != Status.ON) return
+        if (!meshing()) return
+        // What each connection carries follows who is on this phone's call.
+        for (peer in peers.values.toList()) {
+            // The other device announced itself again, perhaps only now listening: an offer of ours still
+            // unanswered goes again at once rather than at its next retry.
+            val at = ok[peer.device]?.entry?.updatedAt ?: 0L
+            if (at > peer.heard) {
+                val first = peer.heard == 0L
+                peer.heard = at
+                val out = peer.offerOut
+                if (!first && out != null && peer.pc.signaling == "have-local-offer") send(peer.device, "offer", sdp = out)
+            }
+            val want = sendsTo(ok[peer.device])
+            if (want != peer.sending) { peer.sending = want; peer.pc.attach(if (want) local else null); renegotiate(peer) }
+        }
         val me = ctx().device
         val t = ctx().now()
         pendingOffers.entries.removeAll { t - it.value.second > SIGNAL_STALE_SECONDS }
@@ -413,10 +487,20 @@ class RoomCall(
     }
 
     private fun makePeer(device: String, participant: String): Peer {
-        val peer = Peer(device, participant, env.createPeerConnection(iceServers, local!!))
+        val peer = Peer(device, participant, env.createPeerConnection(iceServers, null))
         wire(peer)
         peers[device] = peer
+        peer.sending = sendsTo(room.roster.present().firstOrNull { it.entry.device == device })
+        peer.pc.attach(if (peer.sending) local else null)
         return peer
+    }
+
+    /** Offer again, so the other phone learns what this connection now carries. */
+    private suspend fun renegotiate(peer: Peer) {
+        if (!peer.offered && !peer.pc.hasRemote) return // the first offer or answer will carry it
+        if (peer.pc.signaling != "stable") { peer.renegotiate = true; return }
+        peer.renegotiate = false
+        runCatching { sendOffer(peer, peer.pc.createOffer()) }
     }
 
     private fun wire(peer: Peer) {
@@ -483,13 +567,16 @@ class RoomCall(
         val before = sdpSession(peer.pc.remoteSdp)
         if (before != null && before != sdpSession(sdp)) {
             close(peer)
-            peer = Peer(peer.device, peer.participant, env.createPeerConnection(iceServers, local!!)).also { wire(it); peers[it.device] = it }
+            val sending = peer.sending
+            peer = Peer(peer.device, peer.participant, env.createPeerConnection(iceServers, null)).also { wire(it); peers[it.device] = it }
+            peer.sending = sending; peer.pc.attach(if (sending) local else null)
         }
         if (peer.pc.signaling == "have-local-offer") {
             // Offers crossed: the lower device is polite and gives way; the other keeps its own.
             if (ctx().device > peer.device) return
             peer.pc.rollback()
             peer.resend?.cancel()
+            peer.renegotiate = true // what our own offer would have said still needs saying
         }
         peer.politeWait?.cancel()
         peer.pc.setRemote("offer", sdp)
@@ -498,6 +585,7 @@ class RoomCall(
         peer.pc.setLocal("answer", answer)
         peer.offerIn = sdp; peer.answerOut = answer
         send(peer.device, "answer", sdp = answer)
+        if (peer.renegotiate) renegotiate(peer)
     }
 
     private suspend fun flushIce(peer: Peer) {
@@ -523,6 +611,7 @@ class RoomCall(
                 "answer" -> if (peer.pc.signaling == "have-local-offer") {
                     peer.resend?.cancel()
                     peer.pc.setRemote("answer", s.body.sdp!!); flushIce(peer)
+                    if (peer.renegotiate) renegotiate(peer)
                 }
                 "ice" -> if (peer.pc.hasRemote) peer.pc.addIceCandidate(s.body.candidate!!) else peer.pendingIce += s.body.candidate!!
             }
@@ -559,12 +648,12 @@ class RoomCall(
         if (status == Status.IDLE) return
         val call = id
         heartbeat?.cancel(); heartbeat = null
-        unwatchSignals?.invoke(); unwatchSignals = null
-        peers.values.forEach { close(it) }
-        peers.clear(); pendingOffers.clear()
-        local?.stop(); local = null
         val wasOn = status == Status.ON
         status = Status.IDLE
+        // Still in the room: the connections stay, carrying nothing. Gone from it: they close.
+        if (opens > 0) for (peer in peers.values.toList()) { if (peer.sending) { peer.sending = false; peer.pc.attach(null); renegotiate(peer) } }
+        else stopMesh()
+        local?.stop(); local = null
         ended = reason
         changed()
         if (wasOn && call != null) {
@@ -578,7 +667,10 @@ class RoomCall(
 
     suspend fun close() {
         leave()
-        withContext(engine) { unwatchRoom?.invoke(); unwatchRoom = null; descriptors?.second?.invoke(); descriptors = null }
+        withContext(engine) {
+            stopMesh(); releaseOpen?.invoke(); releaseOpen = null; opens = 0
+            unwatchRoom?.invoke(); unwatchRoom = null; descriptors?.second?.invoke(); descriptors = null
+        }
         scope.cancel()
     }
 }

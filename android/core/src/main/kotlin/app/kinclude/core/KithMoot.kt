@@ -192,7 +192,6 @@ class KithMootRoom(
     private val names = HashMap<String, String>()
     private val subs = ArrayList<() -> Unit>()
     private val chatSubs = HashMap<Int, () -> Unit>()
-    private var releaseRoster: (() -> Unit)? = null
     @Volatile private var currentKeys: EpochKeys? = null
     private var heartbeat: Job? = null
     private var closed = false
@@ -221,7 +220,9 @@ class KithMootRoom(
         subs += transport.subscribe(listOf(Filter.of(KIND_ROOM_REKEY, d = roomId)), ::deliver)
         subs += transport.subscribe(listOf(Filter.of(KIND_EPOCH_GRANT, d = roomId, p = device)), ::deliver)
         for (n in epochs.keys.toList()) watchChat(n)
-        releaseRoster = roster.hold()
+        // Who is here is followed always; this phone shows itself only while the room is
+        // on screen or on a call (`RoomCall.open`, `RoomCall.join`), as a family room does.
+        roster.refresh()
         requestEpoch(force = true)
         heartbeat = scope.launch {
             while (isActive) {
@@ -241,7 +242,7 @@ class KithMootRoom(
     fun close() {
         closed = true
         heartbeat?.cancel()
-        subs.forEach { it() }; chatSubs.values.forEach { it() }; releaseRoster?.invoke(); roster.close()
+        subs.forEach { it() }; chatSubs.values.forEach { it() }; roster.close()
         scope.cancel()
     }
 

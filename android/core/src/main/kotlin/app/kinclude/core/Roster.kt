@@ -10,6 +10,7 @@ import dev.forgesworn.kithmoot.protocol.SpryKey
 import dev.forgesworn.kithmoot.protocol.TrackRef
 import dev.forgesworn.kithmoot.protocol.decodeRosterEvent
 import dev.forgesworn.kithmoot.protocol.encodeRosterEvent
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -119,11 +120,20 @@ class RoomRoster(
         sub = e.id to transport.subscribe(listOf(Filter.of(KIND_ROSTER, d = e.id)), { ev -> scope.launch { onEvent(ev) } })
     }
 
-    private suspend fun announce(reply: Boolean = false, left: Boolean = false) {
-        val e = epoch() ?: return
-        val cred = credential() ?: return
+    private var lastSent = 0L
+    private val sending = kotlinx.coroutines.sync.Mutex()
+
+    /**
+     * Publish this phone's entry. The newest entry wins, by time, so two in one
+     * second could arrive the wrong way round and an old one win: each entry is
+     * stamped at least a second after the one before, and they go out in order.
+     */
+    private suspend fun announce(reply: Boolean = false, left: Boolean = false) = sending.withLock {
+        val e = epoch() ?: return@withLock
+        val cred = credential() ?: return@withLock
+        val at = maxOf(now(), lastSent + 1).also { lastSent = it }
         val entry = RosterEntry(participant, device, cred, name = sanitiseName(name), tracks = if (left) emptyList() else tracks,
-            updatedAt = now(), reply = reply, left = left, spryKey = spryKey, call = if (left) null else call)
+            updatedAt = at, reply = reply, left = left, spryKey = spryKey, call = if (left) null else call)
         runCatching { transport.publish(encodeRosterEvent(entry, e.id, e.key, deviceSk)) }
     }
 
