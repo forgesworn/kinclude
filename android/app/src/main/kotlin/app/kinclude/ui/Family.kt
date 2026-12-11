@@ -314,7 +314,7 @@ private fun ThisPhone(graph: AppGraph, h: Household) {
         Text("Call servers", fontWeight = FontWeight.SemiBold)
         Text("STUN helps calls connect directly. The server sees your public IP address, port and when you connect to it. It carries no call audio or video.",
             style = MaterialTheme.typography.bodySmall)
-        Text("The default STUN server is Cloudflare ($DEFAULT_STUN_SERVER). You can replace it with one you trust, or remove it. Some calls may then need a TURN server.",
+        Text("The default STUN server is Cloudflare ($DEFAULT_STUN_SERVER). You can replace it with one you trust, or remove it.",
             style = MaterialTheme.typography.bodySmall)
         Text("Starting calls needs a TURN server, your own or one a friend shares: without one, too many calls never connect. Put each server on its own line, with the username and password after each TURN address. Without one you can still join calls others start.",
             style = MaterialTheme.typography.bodySmall)

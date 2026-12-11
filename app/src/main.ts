@@ -453,7 +453,7 @@ function IceSettings() {
     : 'This build has no default STUN server.'
   return html`<div class="stack" style="margin-top:.5rem">
     <p class="muted small">STUN helps calls connect directly. The server sees your public IP address, port and when you connect to it. It carries no call audio or video.</p>
-    <p class="muted small">${discovery} You can replace the STUN address with one you trust, or remove it. Some calls may then need a TURN server.</p>
+    <p class="muted small">${discovery} You can replace the STUN address with one you trust, or remove it. With STUN off, some calls may need a TURN server.</p>
     <label for="call-servers">Server addresses</label>
     <p class="muted small" id="call-servers-help">Enter one server per line. For a TURN server, add its username and password after the address.</p>
     <textarea id="call-servers" aria-describedby="call-servers-help" rows="3" class="mono" value=${text} onInput=${(e: Event) => setText((e.target as HTMLTextAreaElement).value)} />
