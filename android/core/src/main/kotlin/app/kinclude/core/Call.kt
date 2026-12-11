@@ -116,6 +116,22 @@ fun decodePresence(e: NostrEvent, roomId: String, epochKey: ByteArray, now: Long
     Presence(call, state == "on", participant, e.pubkey, credential, video, at)
 }.getOrNull()
 
+/** How long after a call begins a phone still rings for it. */
+const val RING_SECONDS = 60L
+
+/**
+ * Whether this phone rings for its room's call: somebody else is on it, it
+ * began within the last minute, and this phone's person is not already on
+ * it, here or on another of their devices. A person who answers on one
+ * device stops the rest ringing.
+ */
+fun shouldRing(call: CallNow?, me: String, reading: Boolean, onThisPhone: Boolean, now: Long): Boolean {
+    if (call == null || !reading || onThisPhone) return false
+    if (call.on.any { it.participant == me }) return false
+    val others = call.on.filter { it.participant != me }
+    return others.isNotEmpty() && now - others.minOf { it.at } <= RING_SECONDS
+}
+
 // ---------------------------------------------------------------- the call
 
 data class IceServer(val urls: String, val username: String? = null, val credential: String? = null)

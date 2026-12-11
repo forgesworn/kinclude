@@ -18,6 +18,7 @@ import app.kinclude.MainActivity
 import app.kinclude.R
 import app.kinclude.core.Household
 import app.kinclude.core.RoomView
+import app.kinclude.core.shouldRing
 
 /**
  * What reaches the phone's notification shade, without any push service:
@@ -102,11 +103,12 @@ class Notifier(private val context: Context) {
     @Suppress("MissingPermission")
     private fun call(roomId: String, v: RoomView, h: Household, names: (String) -> String, onIt: Boolean, now: Long) {
         val c = v.call
-        val others = c?.on?.filter { it.participant != h.me }.orEmpty()
-        if (c == null || others.isEmpty() || onIt || !v.reading) { manager.cancel(roomId, ID_CALL); return }
-        val started = others.minOf { it.at }
-        // Ring for a call that began in the last minute, once per call.
-        if (now - started > 60 || prefs.getString("call.$roomId", null) == c.id) return
+        // Answered on another of this person's devices, or over: stop ringing here.
+        if (!shouldRing(c, h.me, v.reading, onIt, now)) { manager.cancel(roomId, ID_CALL); return }
+        c!!
+        val others = c.on.filter { it.participant != h.me }
+        // Once per call.
+        if (prefs.getString("call.$roomId", null) == c.id) return
         prefs.edit().putString("call.$roomId", c.id).apply()
         val caller = Person.Builder().setName(names(others.first().participant)).setImportant(true).build()
         val answer = open(roomId, true, roomId.hashCode() + 1)

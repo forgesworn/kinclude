@@ -228,4 +228,18 @@ class CallTest {
         assertEquals(Vectors.str("derived", "presenceTag"), tag)
         assertEquals(Vectors.str("derived", "presenceKey"), k.toHex())
     }
+
+    @Test fun answeringOnOneDeviceStopsTheOthersRinging() {
+        val me = "a".repeat(64); val gran = "b".repeat(64); val call = "c".repeat(32)
+        val now = 1_000L
+        val rung = CallNow(call, listOf(CallRecord(gran, call, true, false, now - 5)))
+        assertTrue(shouldRing(rung, me, reading = true, onThisPhone = false, now = now))
+        // The same person joined from another phone (or another app in the room).
+        val answered = CallNow(call, rung.on + CallRecord(me, call, true, false, now - 1))
+        assertEquals(false, shouldRing(answered, me, reading = true, onThisPhone = false, now = now))
+        assertEquals(false, shouldRing(rung, me, reading = true, onThisPhone = true, now = now))
+        assertEquals(false, shouldRing(rung, me, reading = false, onThisPhone = false, now = now))
+        assertEquals(false, shouldRing(rung, me, reading = true, onThisPhone = false, now = now + RING_SECONDS + 10))
+        assertEquals(false, shouldRing(null, me, reading = true, onThisPhone = false, now = now))
+    }
 }
