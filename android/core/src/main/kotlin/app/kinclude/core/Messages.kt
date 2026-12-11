@@ -73,6 +73,8 @@ data class RoomMessage(
     val sentAtMs: Long? = null,
     val retracts: String? = null,
     val kinclude: Payload? = null,
+    /** A bot's owner, from a KithMoot ownership proof that checks out (never written by Kinclude). */
+    val ownedBy: String? = null,
 )
 
 fun newMessageId(): String = Entropy.bytes(16).toHex()
@@ -178,5 +180,6 @@ fun decodeMessage(e: NostrEvent, roomId: String, stream: Stream, now: Long): Roo
     val kinclude = raw["kinclude"]?.let { readPayload(it.jsonObject) ?: return null }
     val ms = raw["sentAtMs"]?.jsonPrimitive?.longOrNull?.takeIf { it / 1000 == sentAt }
     RoomMessage(id, participant, device, credential, text, sentAt, sanitiseName(raw["name"]?.jsonPrimitive?.contentOrNull), ms,
-        raw["retracts"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotEmpty() && it.length <= 128 }, kinclude)
+        raw["retracts"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotEmpty() && it.length <= 128 }, kinclude,
+        verifyOwnership(raw["owner"] as? JsonObject, participant, sentAt))
 }.getOrNull()

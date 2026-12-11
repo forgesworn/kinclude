@@ -68,6 +68,7 @@ fun HomeScreen(graph: AppGraph, tab: Tab, onTab: (Tab) -> Unit, open: (Screen) -
     val household by graph.household.collectAsStateWithLifecycle()
     val h = household ?: return
     var newRoom by remember { mutableStateOf(false) }
+    var joinKithMoot by remember { mutableStateOf(false) }
     Scaffold(
         topBar = {
             TopAppBar(title = {
@@ -94,11 +95,12 @@ fun HomeScreen(graph: AppGraph, tab: Tab, onTab: (Tab) -> Unit, open: (Screen) -
             }
         }
     }
-    if (newRoom) NewRoomDialog(graph, h, onDone = { id -> newRoom = false; id?.let { open(Screen.Chat(it)) } })
+    if (newRoom) NewRoomDialog(graph, h, onDone = { id -> newRoom = false; id?.let { open(Screen.Chat(it)) } }, joinKithMoot = { newRoom = false; joinKithMoot = true })
+    if (joinKithMoot) JoinKithMootDialog(graph, h) { id -> joinKithMoot = false; id?.let { open(Screen.KithMoot(it)) } }
 }
 
 @Composable
-private fun NewRoomDialog(graph: AppGraph, h: Household, onDone: (String?) -> Unit) {
+private fun NewRoomDialog(graph: AppGraph, h: Household, onDone: (String?) -> Unit, joinKithMoot: () -> Unit) {
     var name by remember { mutableStateOf("") }
     val scope = rememberCoroutineScope()
     AlertDialog(
@@ -109,6 +111,7 @@ private fun NewRoomDialog(graph: AppGraph, h: Household, onDone: (String?) -> Un
                 Text("You can add your children and the people you know once it is made. Everyone already in it has to agree to each newcomer.",
                     style = MaterialTheme.typography.bodySmall)
                 OutlinedTextField(name, { name = it.take(40) }, label = { Text("Name, e.g. Home") }, singleLine = true)
+                TextButton(joinKithMoot) { Text("Or join a KithMoot room from its link") }
             }
         },
         confirmButton = {
@@ -121,7 +124,8 @@ private fun NewRoomDialog(graph: AppGraph, h: Household, onDone: (String?) -> Un
 // Everything the list shows, invitations included: the list redraws only
 // when this changes, so anything read straight from the household could
 // arrive and stay off screen.
-private data class ChatsData(val views: Map<String, RoomView>, val approvals: List<Pair<RoomView, Proposal>>, val tiers: List<PendingTier>, val invites: List<PendingInvite>)
+private data class ChatsData(val views: Map<String, RoomView>, val approvals: List<Pair<RoomView, Proposal>>, val tiers: List<PendingTier>, val invites: List<PendingInvite>,
+    val kithmoot: List<app.kinclude.core.KithMootView>)
 
 @Composable
 private fun ChatsTab(graph: AppGraph, h: Household, open: (Screen) -> Unit) {
@@ -131,7 +135,8 @@ private fun ChatsTab(graph: AppGraph, h: Household, open: (Screen) -> Unit) {
             val v = views.getValue(r.roomId)
             v.proposals.filter { r.approvalsToSign(it.invitee).isNotEmpty() }.map { v to it }
         }
-        ChatsData(views, approvals, h.pendingTiers(), h.data.invites.filter { !(it.forChild != null && it.sender == h.me) })
+        ChatsData(views, approvals, h.pendingTiers(), h.data.invites.filter { !(it.forChild != null && it.sender == h.me) },
+            h.kithmoot.values.map { it.view() }.sortedByDescending { it.messages.lastOrNull()?.sentAt ?: 0L })
     } ?: return
     val scope = rememberCoroutineScope()
     val names = { pk: String -> nameOf(h, data.views.values, pk) }
@@ -197,7 +202,7 @@ private fun ChatsTab(graph: AppGraph, h: Household, open: (Screen) -> Unit) {
                 no = null,
             )
         }
-        if (rows.isEmpty()) item {
+        if (rows.isEmpty() && data.kithmoot.isEmpty()) item {
             Text(
                 if (h.data.child) "No chats yet. When a parent or carer adds you to a room, it shows here." else "No chats yet. Make a room with the pencil button, then add your family.",
                 Modifier.padding(24.dp), color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -229,6 +234,28 @@ private fun ChatsTab(graph: AppGraph, h: Household, open: (Screen) -> Unit) {
                         else if (unread > 0) Badge(containerColor = MaterialTheme.colorScheme.primary) { Text("$unread") }
                     }
                 },
+            )
+            HorizontalDivider(Modifier.padding(start = 80.dp), color = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f))
+        }
+        // Rooms from KithMoot links, such as a game's chat: kept apart from the family's own.
+        if (data.kithmoot.isNotEmpty()) item(key = "kithmoot") {
+            Text("KithMoot rooms", Modifier.padding(start = 16.dp, top = 16.dp, bottom = 4.dp), style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        items(data.kithmoot, key = { "k" + it.roomId }) { v ->
+            val last = v.messages.lastOrNull()
+            ListItem(
+                modifier = Modifier.clickable { open(Screen.KithMoot(v.roomId)) },
+                leadingContent = { Avatar(v.name) },
+                headlineContent = { Text(v.name, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                supportingContent = {
+                    Text(when {
+                        last != null -> (if (last.from == h.me) "You: " else "${last.name ?: "Someone"}: ") + last.text
+                        v.reading -> "No messages yet"
+                        else -> "Waiting to be let in…"
+                    }, maxLines = 1, overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                },
+                trailingContent = { last?.let { Text(timeOf(it.sentAt), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant) } },
             )
             HorizontalDivider(Modifier.padding(start = 80.dp), color = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f))
         }

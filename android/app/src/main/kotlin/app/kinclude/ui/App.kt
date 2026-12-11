@@ -43,6 +43,7 @@ sealed interface Screen {
     data class Home(val tab: Tab = Tab.CHATS) : Screen
     data class Chat(val roomId: String) : Screen
     data class Call(val roomId: String) : Screen
+    data class KithMoot(val roomId: String) : Screen
 }
 
 enum class Tab { CHATS, CALLS, FAMILY }
@@ -78,6 +79,7 @@ private fun Navigator(graph: AppGraph) {
         is Screen.Home -> HomeScreen(graph, s.tab, onTab = home, open = go)
         is Screen.Chat -> ChatScreen(graph, s.roomId, back = back, call = { go(Screen.Call(s.roomId)) })
         is Screen.Call -> CallScreen(graph, s.roomId, back = back)
+        is Screen.KithMoot -> KithMootChatScreen(graph, s.roomId, back = back)
     }
 }
 

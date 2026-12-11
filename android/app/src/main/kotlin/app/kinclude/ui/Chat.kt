@@ -75,7 +75,7 @@ import kotlinx.coroutines.launch
 
 private sealed interface Line {
     val at: Long
-    data class Message(val id: String, val from: String, val name: String?, val text: String, override val at: Long, val emergency: Boolean) : Line
+    data class Message(val id: String, val from: String, val name: String?, val text: String, override val at: Long, val emergency: Boolean, val bot: String? = null) : Line
     data class Note(val text: String, override val at: Long, val alert: Boolean = false) : Line
 }
 
@@ -173,7 +173,7 @@ fun ChatScreen(graph: AppGraph, roomId: String, back: () -> Unit, call: () -> Un
 
 private fun timeline(v: RoomView, h: Household, names: (String) -> String): List<Line> {
     val out = ArrayList<Line>()
-    v.messages.forEach { out += Line.Message(it.id, it.from, it.name, it.text, it.sentAt, it.viaEmergency) }
+    v.messages.forEach { out += Line.Message(it.id, it.from, it.name, it.text, it.sentAt, it.viaEmergency, botOf(it.ownedBy, names)) }
     // The latest receipt from each guardian, as WhatsApp shows "seen".
     v.receipts.groupBy { it.guardian to it.child }.values.map { r -> r.maxBy { it.at } }
         .forEach { out += Line.Note("${names(it.guardian)} read this conversation · ${clockOf(it.at)}", it.at) }
@@ -220,7 +220,7 @@ private fun Bubble(m: Line.Message, mine: Boolean, name: String) {
             modifier = Modifier.widthIn(max = 300.dp),
         ) {
             Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
-                if (!mine) Text(name, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.SemiBold)
+                if (!mine) Text(listOfNotNull(name, m.bot).joinToString(" · "), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.SemiBold)
                 Text(m.text, style = MaterialTheme.typography.bodyLarge)
                 Text(clockOf(m.at), Modifier.align(Alignment.End), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
@@ -229,7 +229,7 @@ private fun Bubble(m: Line.Message, mine: Boolean, name: String) {
 }
 
 @Composable
-private fun Composer(text: String, onText: (String) -> Unit, send: () -> Unit) {
+internal fun Composer(text: String, onText: (String) -> Unit, send: () -> Unit) {
     Row(Modifier.fillMaxWidth().navigationBarsPadding().imePadding().padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
         TextField(
             text, onText, Modifier.weight(1f), placeholder = { Text("Message") }, maxLines = 5,
@@ -330,6 +330,20 @@ private fun PeopleSheet(graph: AppGraph, h: Household, room: KincludeRoom, v: Ro
                         }
                         val creator = v.creator
                         if (m.pk != h.me && creator != null && mayRemove(s, h.me, m.pk, creator)) TextButton({ scope.launch { room.remove(m.pk); close() } }) { Text("Remove") }
+                    }
+                }
+                // Approved and invited, not here yet: someone who uses the KithMoot app can come in by its link.
+                val context = androidx.compose.ui.platform.LocalContext.current
+                v.proposals.filter { it.invited && it.role == Role.ADULT }.forEach { p ->
+                    val link by androidx.compose.runtime.produceState<String?>(null, p.invitee) { value = room.kithMootLinkFor(p.invitee, graph.relays) }
+                    link?.let { l ->
+                        HorizontalDivider()
+                        Text("${p.name ?: names(p.invitee)} is approved and invited. If they use the KithMoot app rather than Kinclude, send them this room's KithMoot link. It lets in only them.",
+                            style = MaterialTheme.typography.bodySmall)
+                        OutlinedButton({
+                            context.startActivity(android.content.Intent.createChooser(android.content.Intent(android.content.Intent.ACTION_SEND)
+                                .setType("text/plain").putExtra(android.content.Intent.EXTRA_TEXT, l), "Send the KithMoot link"))
+                        }, Modifier.fillMaxWidth()) { Text("Send ${p.name ?: names(p.invitee)} a KithMoot link") }
                     }
                 }
                 if (v.role == MemberRole.ADULT) {

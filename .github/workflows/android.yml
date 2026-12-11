@@ -41,8 +41,22 @@ jobs:
           cache: npm
       # The offline relay the Kotlin relay pool is tested against.
       - run: npm ci
+      # The real KithMoot, pinned, for the tests that Kinclude and KithMoot
+      # still understand each other (KithMootInteropTest): its own agent
+      # makes and joins rooms against Kinclude over the offline relay.
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          repository: forgesworn/kithmoot
+          ref: b8cb4d952c782b7cbd40390e3bad1b44233bc965
+          path: kithmoot
+          persist-credentials: false
+      - name: Build KithMoot's agent
+        working-directory: kithmoot
+        run: npm ci && npm run build:lib
       - name: Build the app and run every Kotlin test
         working-directory: android
+        env:
+          KITHMOOT_DIR: ${{ github.workspace }}/kithmoot
         run: ./gradlew :app:assembleDebug :app:testDebugUnitTest :core:test :net:test --console=plain --stacktrace
       - uses: actions/upload-artifact@v4
         with:

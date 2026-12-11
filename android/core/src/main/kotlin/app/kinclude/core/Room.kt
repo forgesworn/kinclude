@@ -63,7 +63,7 @@ data class RoomSecrets(
     val hello: List<NostrEvent> = emptyList(),
 )
 
-data class ShownMessage(val id: String, val from: String, val name: String?, val text: String, val sentAt: Long, val epoch: Int, val viaEmergency: Boolean)
+data class ShownMessage(val id: String, val from: String, val name: String?, val text: String, val sentAt: Long, val epoch: Int, val viaEmergency: Boolean, val ownedBy: String? = null)
 data class ProposalApproval(val child: String, val byChild: Boolean, val byGuardian: String?)
 data class Proposal(val invitee: String, val name: String?, val role: Role, val guardians: List<String>, val by: String, val at: Long,
     val expires: Long, val approvals: List<ProposalApproval>, val invited: Boolean)
@@ -170,6 +170,8 @@ class KincludeRoom(private val opts: RoomOptions) {
     private val escrows = HashMap<String, HeldEscrow>()
     private val emergencies = ArrayList<SignedEmergency>()
     private val hellos = LinkedHashMap<String, Pair<Long, String?>>()
+    /** Key requests from approved adults arriving with the KithMoot app, answered once they are let in. */
+    private val waitingRequests = LinkedHashMap<String, Pair<dev.forgesworn.kithmoot.protocol.EpochRequest, Long>>()
     /** Why each newcomer was last left waiting: reported once per change, not on every settle. */
     private val waitReasons = HashMap<String, String>()
     private val removals = ArrayList<Pair<String, String>>()
@@ -454,7 +456,17 @@ class KincludeRoom(private val opts: RoomOptions) {
                 encodeEpochGrant(roomId, sk, req.device, req.request, now(), RoomEpoch(s.epoch, epochSecret), s.removed)
             req.participant in s.removed -> encodeEpochGrant(roomId, sk, req.device, req.request, now(), refused = "removed")
             // Anybody else may be waiting to be admitted: say nothing yet.
-            else -> null
+            else -> {
+                // An approved adult on the KithMoot app sends no hello: its key
+                // request is its arrival. The same approvals still decide
+                // whether it is let in; this only stands in for the hello.
+                val p = proposals[req.participant]
+                if (p != null && p.p.role == Role.ADULT && req.participant in issued && s.member(req.participant) == null) {
+                    if (req.participant !in hellos) hellos[req.participant] = now() to null
+                    waitingRequests[req.participant] = req to now()
+                }
+                null
+            }
         }
         if (grant != null) scope.launch { opts.transport.publish(grant) }
     }
@@ -566,6 +578,12 @@ class KincludeRoom(private val opts: RoomOptions) {
             recipients, dropped, now, commit = true, members = readers, scheduled = dropped.isEmpty() && emergency && !changed))
         adoptEpoch(nextEpoch, nextSecret)
         publishState(s.copy(seq = s.seq + 1, prev = head.event.id, epoch = nextEpoch, members = members, readers = readers, removed = removed))
+        for ((pk, held) in waitingRequests.toList()) {
+            if (pk !in readers && now - held.second < 90) continue
+            waitingRequests.remove(pk)
+            if (pk in readers && now - held.second < 90)
+                opts.transport.publish(encodeEpochGrant(roomId, sk, held.first.device, held.first.request, now, RoomEpoch(nextEpoch, nextSecret), removed))
+        }
     }
 
     private fun departedAt(pk: String): Long? {
@@ -595,6 +613,17 @@ class KincludeRoom(private val opts: RoomOptions) {
         for (r in if (p.role == Role.CHILD) p.guardians else listOf(invitee)) {
             opts.transport.publish(wrapInvitation(opts.identity, r, envelope, now()))
         }
+    }
+
+    /**
+     * For an approved adult who uses the KithMoot app: a link their app
+     * opens into this room. Only this room's own phone holds it, once the
+     * approvals are complete and the invitation is issued.
+     */
+    suspend fun kithMootLinkFor(invitee: String, relays: List<String>): String? = withContext(engine) {
+        val bearer = issued[invitee] ?: return@withContext null
+        if (proposals[invitee]?.p?.role != Role.ADULT || head()?.state?.member(invitee) != null) return@withContext null
+        kithMootLink(bearer, authority, relays, head()?.state?.name)
     }
 
     private suspend fun publishState(state: RoomState) {
@@ -756,7 +785,7 @@ class KincludeRoom(private val opts: RoomOptions) {
             s != null && current >= s.epoch && me in s.readers,
             removedMe || (s != null && me in s.removed),
             if (s != null) banners(s, tierOf) else emptyList(), tierMap,
-            visible.map { ShownMessage(it.msg.id, it.msg.participant, it.msg.name, it.msg.text, it.msg.sentAt, it.epoch, it.viaEmergency) },
+            visible.map { ShownMessage(it.msg.id, it.msg.participant, it.msg.name, it.msg.text, it.msg.sentAt, it.epoch, it.viaEmergency, it.msg.ownedBy) },
             all.size - visible.size, gated, props,
             receipts.filter { belongs(it.epoch, it.participant, it.sentAt) }.map { it.r },
             emergencies.toList(), openable, call, log,

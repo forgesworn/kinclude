@@ -39,6 +39,14 @@ object HouseholdJson {
                 i.forChild?.let { put("forChild", it) }
             }
         }))
+        if (d.kithmoot.isNotEmpty()) put("kithmoot", JsonArray(d.kithmoot.map { k ->
+            buildJsonObject {
+                put("secret", k.secret); put("authority", k.authority)
+                put("relays", JsonArray(k.relays.map { JsonPrimitive(it) }))
+                k.name?.let { put("name", it) }
+                put("epochs", buildJsonObject { k.epochs.toSortedMap().forEach { (n, v) -> put(n.toString(), v) } })
+            }
+        }))
     }.toString()
 
     private fun roomJson(s: RoomSecrets): JsonObject = buildJsonObject {
@@ -76,6 +84,12 @@ object HouseholdJson {
                 val env = InvitationEnvelope.read(i.jsonObject["envelope"]!!.jsonObject) ?: return@mapNotNull null
                 PendingInvite(i.s("id")!!, env, i.s("sender")!!,
                     i.jsonObject["approvals"]?.jsonArray?.map { NostrEvent.fromJson(it) } ?: emptyList(), i.s("forChild"))
+            },
+            kithmoot = arr("kithmoot").map { k ->
+                val j = k.jsonObject
+                KithMootSecrets(k.s("secret")!!, k.s("authority")!!,
+                    j["relays"]?.jsonArray?.mapNotNull { it.jsonPrimitive.contentOrNull } ?: emptyList(), k.s("name"),
+                    j["epochs"]?.jsonObject?.mapNotNull { (n, v) -> n.toIntOrNull()?.let { it to v.jsonPrimitive.content } }?.toMap() ?: emptyMap())
             },
         )
     }.getOrNull()

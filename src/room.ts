@@ -216,6 +216,8 @@ export class KincludeRoom {
   private readonly escrows = new Map<string, { device: string; copies: Array<{ guardian: string; ct: string }> }>()
   private readonly emergencies: Array<SignedEmergency & { device: string }> = []
   private readonly hellos = new Map<string, { device: string; at: number; name?: string }>()
+  /** Key requests from approved adults arriving with the KithMoot app, answered once they are let in. */
+  private readonly waitingRequests = new Map<string, { device: string; request: string; at: number }>()
   private readonly removals: Array<{ actor: string; target: string }> = []
   private readonly callRecords: Array<{ participant: string; call: string; state: 'join' | 'leave'; video: boolean; at: number; epoch: number }> = []
   private readonly devices = new Map<string, Map<string, DeviceCredential | undefined>>()
@@ -610,6 +612,16 @@ export class KincludeRoom {
       grant = encodeEpochGrant({ roomId: this.roomId, authoritySk: this.authoritySk, device: req.device, request: req.request, now: this.now(), refused: 'removed' })
     }
     // Anybody else may be waiting to be admitted: say nothing yet.
+    else {
+      // An approved adult on the KithMoot app sends no hello: its key request
+      // is its arrival. The same approvals still decide whether it is let
+      // in; this only stands in for the hello.
+      const p = this.proposals.get(req.participant)
+      if (p && p.p.role === 'adult' && this.issued.has(req.participant) && !head.state.members.some((m) => m.pk === req.participant)) {
+        if (!this.hellos.has(req.participant)) this.hellos.set(req.participant, { device: req.device, at: this.now() })
+        this.waitingRequests.set(req.participant, { device: req.device, request: req.request, at: this.now() })
+      }
+    }
     if (grant) void this.opts.transport.publish(grant)
   }
 
@@ -798,6 +810,17 @@ export class KincludeRoom {
     }))
     this.adoptEpoch(nextEpoch, secret)
     await this.publishState({ ...s, seq: s.seq + 1, prev: head.event.id, epoch: nextEpoch, members, readers, removed })
+    for (const [pk, held] of [...this.waitingRequests]) {
+      const fresh = now - held.at < 90
+      if (!readers.includes(pk) && fresh) continue
+      this.waitingRequests.delete(pk)
+      if (readers.includes(pk) && fresh) {
+        await this.opts.transport.publish(encodeEpochGrant({
+          roomId: this.roomId, authoritySk: this.authoritySk!, device: held.device, request: held.request, now,
+          epoch: { epoch: nextEpoch, secret }, removed,
+        }))
+      }
+    }
   }
 
   /** When `pk` last left the room, by the state that first left them out;

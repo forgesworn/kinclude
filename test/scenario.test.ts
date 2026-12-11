@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
-import { generateSecretKey, type Event } from 'nostr-tools/pure'
+import { generateSecretKey, getPublicKey, type Event } from 'nostr-tools/pure'
 import { hexToBytes } from '@noble/hashes/utils'
-import { deriveRoom, requestPersistentRoomAdmission, roomInvitation } from '@forgesworn/fold-kit'
+import { createDeviceCredential, deriveRoom, requestPersistentRoomAdmission, requestRoomEpoch, roomInvitation } from '@forgesworn/fold-kit'
 import { MemoryRelay } from '../src/memory-relay.js'
 import { KincludeRoom } from '../src/room.js'
 import { unwrapInvitation, type InvitationEnvelope } from '../src/invite.js'
@@ -308,5 +308,56 @@ describe('oversight tiers', () => {
     await quiet(h.relay, h.rooms)
     expect(h.dadRoom.view().messages.map((m) => m.text)).not.toContain('written after I left')
     clock.t -= 3600
+  })
+})
+
+describe('an adult on the KithMoot app', () => {
+  // KithMoot opens the room's group invitation and asks the authority for
+  // the key; it never says Kinclude's hello. Approved, that request is its
+  // arrival; not approved, it is nobody's.
+  async function kithmootJoiner(relay: MemoryRelay, who: Person, bearer: string, authority: string) {
+    const admission = await requestPersistentRoomAdmission({ transport: relay.connect(), invitation: roomInvitation(hexToBytes(bearer), authority, true) })
+    const room = deriveRoom(admission.secret)
+    const deviceSk = generateSecretKey()
+    const credential = await createDeviceCredential({ identity: who.signer, devicePubkey: getPublicKey(deviceSk), roomId: room.roomId, expiresAt: now() + 86_400, now })
+    return requestRoomEpoch({ transport: relay.connect(), roomId: room.roomId, authority, deviceSk, roomKey: room.roomKey, credential, now, timeoutMs: 3_000, retryMs: 200 })
+  }
+
+  it('is let in by the approvals alone, and given the key', async () => {
+    const relay = new MemoryRelay()
+    const mum = adult('Mum')
+    const gran = adult('Gran')
+    const mumRoom = await KincludeRoom.create({
+      transport: relay.connect(), identity: mum.signer, name: 'Mum', roomName: 'Home', now,
+      phoneSecret: generateSecretKey(), requestEveryMs: 0,
+    })
+    await mumRoom.propose({ invitee: gran.pk, name: 'Gran', role: 'adult', guardians: [] })
+    await quiet(relay, [mumRoom])
+    const [invite] = await inbox(relay, gran)
+    const asking = kithmootJoiner(relay, gran, invite!.bearer, invite!.authority)
+    await quiet(relay, [mumRoom])
+    const grant = await asking
+    const state = mumRoom.view().state!
+    expect(state.members.find((m) => m.pk === gran.pk)).toMatchObject({ role: 'adult', name: 'Gran' })
+    expect(state.readers).toContain(gran.pk)
+    expect(grant.epoch).toMatchObject({ epoch: state.epoch })
+    mumRoom.close()
+  })
+
+  it('is not let in on a leaked bearer when somebody else was approved', async () => {
+    const relay = new MemoryRelay()
+    const mum = adult('Mum')
+    const gran = adult('Gran')
+    const stranger = adult('Stranger')
+    const mumRoom = await KincludeRoom.create({
+      transport: relay.connect(), identity: mum.signer, name: 'Mum', roomName: 'Home', now,
+      phoneSecret: generateSecretKey(), requestEveryMs: 0,
+    })
+    await mumRoom.propose({ invitee: gran.pk, name: 'Gran', role: 'adult', guardians: [] })
+    await quiet(relay, [mumRoom])
+    const [invite] = await inbox(relay, gran)
+    await expect(kithmootJoiner(relay, stranger, invite!.bearer, invite!.authority)).rejects.toThrow()
+    expect(mumRoom.view().state!.members.map((m) => m.pk)).toEqual([mum.pk])
+    mumRoom.close()
   })
 })

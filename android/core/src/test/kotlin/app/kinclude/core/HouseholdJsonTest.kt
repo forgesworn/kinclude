@@ -21,6 +21,7 @@ class HouseholdJsonTest {
             ),
             handled = listOf("x", "y"),
             invites = listOf(PendingInvite("w", env, mum.pk, links, forChild = sam.pk)),
+            kithmoot = listOf(KithMootSecrets("a1".repeat(32), "b2".repeat(32), listOf("wss://relay.example"), "World chat", mapOf(3 to "c3".repeat(32)))),
         )
         assertEquals(d, HouseholdJson.read(HouseholdJson.write(d)))
     }

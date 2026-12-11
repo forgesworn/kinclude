@@ -185,6 +185,12 @@ The authority does the following:
 2. Mints a bearer for that invitee alone, publishes a fold-kit 1463, and
    delivers the invitation (§6).
 3. Admits the invitee once their `hello` arrives with what is missing.
+   An adult invitee whose app is KithMoot sends no `hello`. Its epoch
+   request (20468) under the issued invitation stands in for one, and the
+   same approvals decide. Once that adult is a reader, the authority
+   answers the held request with the new epoch, if the request is under
+   90 seconds old. The authority hands such an invitee the invitation as a
+   KithMoot v3 link (`https://kithmoot.app/j/#…`).
 
 Every member's device checks the same rule against each new state.
 

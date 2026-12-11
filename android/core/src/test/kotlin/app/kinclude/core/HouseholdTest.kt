@@ -97,4 +97,12 @@ class HouseholdTest {
         assertEquals("Sam", c.childName)
         assertEquals("Mum", c.guardianName)
     }
+
+    @Test fun aChildsPhoneNeverJoinsAKithMootRoom() = runBlocking {
+        val sam = open(newRelay(), kid("Sam"), true)
+        val link = kithMootLink("d".repeat(64), "e".repeat(64), listOf("wss://relay.example"), "World chat")
+        val refused = runCatching { sam.joinKithMoot(link) }.exceptionOrNull()
+        assertEquals("A child's phone joins only family rooms.", refused?.message)
+        assertTrue(sam.data.kithmoot.isEmpty())
+    }
 }

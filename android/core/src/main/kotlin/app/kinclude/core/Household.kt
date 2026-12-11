@@ -58,6 +58,8 @@ data class HouseholdData(
     val rooms: List<RoomSecrets> = emptyList(),
     val handled: List<String> = emptyList(),
     val invites: List<PendingInvite> = emptyList(),
+    /** Plain KithMoot rooms this phone joined from a link (an adult's phone only). */
+    val kithmoot: List<KithMootSecrets> = emptyList(),
 )
 
 interface HouseholdStore {
@@ -79,10 +81,12 @@ class Household private constructor(
     data: HouseholdData,
     private val now: () -> Long,
     private val onChange: (() -> Unit)?,
+    private val relaysFor: (List<String>) -> RelayTransport,
 ) {
     @Volatile var data: HouseholdData = data
         private set
     val rooms = java.util.concurrent.ConcurrentHashMap<String, KincludeRoom>()
+    val kithmoot = java.util.concurrent.ConcurrentHashMap<String, KithMootRoom>()
     val family = FamilyGraph()
     val tiers = TierLedger(family)
     private val engine: CoroutineDispatcher = Dispatchers.Default.limitedParallelism(1)
@@ -93,9 +97,10 @@ class Household private constructor(
 
     companion object {
         suspend fun open(transport: RelayTransport, identity: KincludeSigner, store: HouseholdStore, name: String = "Me",
-            child: Boolean = false, now: () -> Long = { System.currentTimeMillis() / 1000 }, onChange: (() -> Unit)? = null): Household {
+            child: Boolean = false, now: () -> Long = { System.currentTimeMillis() / 1000 }, onChange: (() -> Unit)? = null,
+            relaysFor: ((List<String>) -> RelayTransport)? = null): Household {
             val data = store.load() ?: HouseholdData(sanitiseName(name) ?: "Me", child, Entropy.bytes(32).toHex())
-            return Household(transport, identity, store, data, now, onChange).also { it.save() }
+            return Household(transport, identity, store, data, now, onChange, relaysFor ?: { transport }).also { it.save() }
         }
     }
 
@@ -107,13 +112,16 @@ class Household private constructor(
         if (!data.child) subs += transport.subscribe(listOf(Filter.of(GIFT_WRAP_KIND, p = me)), { e -> scope.launch { onWrap(e, toIdentity = true) } })
         subs += transport.subscribe(listOf(Filter.of(GIFT_WRAP_KIND, p = inbox)), { e -> scope.launch { onWrap(e, toIdentity = false) } })
         for (s in data.rooms) openRoom(s)
+        if (!data.child) for (s in data.kithmoot) scope.launch {
+            runCatching { openKithMoot(s) }.onFailure { pairingLog("opening KithMoot room failed: $it") }
+        }
         // One of this guardian's own invitations for their child, caught by a restart before it was passed on.
         for (i in data.invites.filter { it.forChild != null && it.sender == me }) scope.launch {
             runCatching { acceptInvite(i.id) }.onFailure { pairingLog("passing on ${i.id.take(8)} failed: $it") }
         }
     }
 
-    fun close() { subs.forEach { it() }; rooms.values.forEach { it.close() }; scope.cancel() }
+    fun close() { subs.forEach { it() }; rooms.values.forEach { it.close() }; kithmoot.values.forEach { it.close() }; scope.cancel() }
 
     // Screens call in from the main thread while relays answer on the engine: one change at a time.
     private val updating = Any()
@@ -126,7 +134,8 @@ class Household private constructor(
     private val saving = Mutex()
     suspend fun save() = saving.withLock {
         val current = data
-        val withEpochs = current.copy(rooms = current.rooms.map { s -> rooms[deriveRoom(s.secret.hexToBytes()).roomId]?.secrets() ?: s })
+        val withEpochs = current.copy(rooms = current.rooms.map { s -> rooms[deriveRoom(s.secret.hexToBytes()).roomId]?.secrets() ?: s },
+            kithmoot = current.kithmoot.map { s -> kithmoot[deriveRoom(s.secret.hexToBytes()).roomId]?.secrets() ?: s })
         store.save(withEpochs)
     }
 
@@ -319,6 +328,39 @@ class Household private constructor(
         rooms[room.roomId] = room
         update { it.copy(rooms = it.rooms + room.secrets()) }
         return room
+    }
+
+    // ------------------------------------------------------------ KithMoot rooms
+
+    /**
+     * Join a plain KithMoot room from its link, such as a game's chat. It is
+     * somebody else's room and Kinclude's rules do not run in it, so a
+     * child's phone never joins one.
+     */
+    suspend fun joinKithMoot(linkText: String): KithMootRoom {
+        check(!data.child) { "A child's phone joins only family rooms." }
+        val link = KithMootLink.read(linkText)
+        val transport = relaysFor(link.relays)
+        val secret = requestPersistentAdmission(transport, link.invitation)
+        val roomId = deriveRoom(secret).roomId
+        kithmoot[roomId]?.let { return it }
+        check(!rooms.containsKey(roomId)) { "That is one of your family rooms already." }
+        val s = KithMootSecrets(secret.toHex(), link.invitation.roomAuthority, link.relays, link.name)
+        update { it.copy(kithmoot = it.kithmoot + s) }
+        save()
+        return openKithMoot(s, transport)
+    }
+
+    private suspend fun openKithMoot(s: KithMootSecrets, transport: RelayTransport = relaysFor(s.relays)): KithMootRoom {
+        val room = KithMootRoom(transport, identity, data.name, s, phoneSecret, now, onChange = { onChange?.invoke() })
+        kithmoot[room.roomId] = room
+        room.start()
+        return room
+    }
+
+    suspend fun leaveKithMoot(roomId: String) {
+        kithmoot.remove(roomId)?.leave()
+        update { d -> d.copy(kithmoot = d.kithmoot.filter { deriveRoom(it.secret.hexToBytes()).roomId != roomId }) }
     }
 
     suspend fun addChild(room: KincludeRoom, child: String) {

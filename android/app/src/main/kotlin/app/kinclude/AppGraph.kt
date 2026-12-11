@@ -78,6 +78,7 @@ class AppGraph(private val context: Context) {
     @Volatile var pairingOffer: app.kinclude.core.PairingOffer? = null
 
     private var pool: RelayPool? = null
+    private val otherPools = java.util.concurrent.CopyOnWriteArrayList<RelayPool>()
     val calls by lazy { WebRtcCalls(context).also { it.relayOnly = relayOnly } }
 
     /** Whether this phone has a TURN server to carry its calls: without one, it does not offer to start them. */
@@ -107,11 +108,21 @@ class AppGraph(private val context: Context) {
     private suspend fun open(saved: IdentityStore.Saved) {
         val signer = identities.signer(saved, context) { signerBridge }
         // A family's own relay asks each phone to sign in as its person (NIP-42); public relays never ask.
-        val p = RelayPool(relays, auth = { relay, challenge ->
+        val auth: suspend (String, String) -> dev.forgesworn.kithmoot.protocol.NostrEvent = { relay, challenge ->
             signer.signEvent(22242, System.currentTimeMillis() / 1000, listOf(listOf("relay", relay), listOf("challenge", challenge)), "")
-        }).also { pool = it }
+        }
+        val p = RelayPool(relays, auth = auth).also { pool = it }
         signedBy = saved.signerPackage ?: "key"
-        val h = Household.open(p, signer, store, saved.name, saved.child, onChange = { changed() })
+        // A KithMoot room keeps to the relays its link names, as the KithMoot app does, with this
+        // phone's own as well. A link can name any relay: this phone signs in only to its own, so
+        // a stranger's relay never learns who is asking.
+        val own = relays.map { it.trimEnd('/') }.toSet()
+        val h = Household.open(p, signer, store, saved.name, saved.child, onChange = { changed() }, relaysFor = { roomRelays ->
+            RelayPool((roomRelays + relays).distinct(), auth = { relay, challenge ->
+                check(relay.trimEnd('/') in own) { "not one of this phone's own relays" }
+                auth(relay, challenge)
+            }).also { otherPools += it }
+        })
         h.start()
         _household.value = h
         KincludeService.start(context)
@@ -191,6 +202,7 @@ class AppGraph(private val context: Context) {
         _household.value?.close()
         KincludeService.stop(context)
         pool?.close()
+        otherPools.forEach { it.close() }; otherPools.clear()
         identities.delete()
         store.delete()
         prefs.edit().remove("backup.at").remove("backup.rooms").apply()
