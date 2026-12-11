@@ -5,7 +5,7 @@ you both chose. Part of the [Kindred](https://kindred.software) suite.
 
 ## Status
 
-The Android app is released (0.2.1; see [`docs/android-app.md`](docs/android-app.md)).
+The Android app is released (0.2.2; see [`docs/android-app.md`](docs/android-app.md)).
 It is the app families use. Its calls run on KithMoot's call model, so they
 cross between Kinclude and the KithMoot apps, and a call server is only ever
 one a person sets up or is given. The TypeScript library and the phone-first
