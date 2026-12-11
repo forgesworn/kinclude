@@ -121,6 +121,10 @@ Kinclude's screens are its own.
   - NIP-42 sign-in, so a family can run its own private relay;
   - calls start only from a phone with a TURN server of its own, while anyone can join;
   - a call no longer hangs up on someone whose presence is late but whose media is still flowing.
+- **First public release (0.2.1):** on GitHub releases and Zapstore, signed with Kinclude's release key (`android/scripts/build-release.sh`). Builds signed with the family-test key can't be updated by it: back up, uninstall, install, restore.
+  - KithMoot's Android protocol module at v0.6.227;
+  - a live call takes fresh logins from a call server that hands out short ones;
+  - a new invitation shows in the chats list at once.
 - **Next:**
   - a child's phone signing through the guardian's My Signet (NIP-46);
   - Android telecom (`ConnectionService`) for calls;
