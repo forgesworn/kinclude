@@ -55,6 +55,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.kinclude.AppGraph
 import app.kinclude.core.Household
+import app.kinclude.core.PendingInvite
 import app.kinclude.core.PendingTier
 import app.kinclude.core.Proposal
 import app.kinclude.core.Role
@@ -117,7 +118,10 @@ private fun NewRoomDialog(graph: AppGraph, h: Household, onDone: (String?) -> Un
     )
 }
 
-private data class ChatsData(val views: Map<String, RoomView>, val approvals: List<Pair<RoomView, Proposal>>, val tiers: List<PendingTier>)
+// Everything the list shows, invitations included: the list redraws only
+// when this changes, so anything read straight from the household could
+// arrive and stay off screen.
+private data class ChatsData(val views: Map<String, RoomView>, val approvals: List<Pair<RoomView, Proposal>>, val tiers: List<PendingTier>, val invites: List<PendingInvite>)
 
 @Composable
 private fun ChatsTab(graph: AppGraph, h: Household, open: (Screen) -> Unit) {
@@ -127,7 +131,7 @@ private fun ChatsTab(graph: AppGraph, h: Household, open: (Screen) -> Unit) {
             val v = views.getValue(r.roomId)
             v.proposals.filter { r.approvalsToSign(it.invitee).isNotEmpty() }.map { v to it }
         }
-        ChatsData(views, approvals, h.pendingTiers())
+        ChatsData(views, approvals, h.pendingTiers(), h.data.invites.filter { !(it.forChild != null && it.sender == h.me) })
     } ?: return
     val scope = rememberCoroutineScope()
     val names = { pk: String -> nameOf(h, data.views.values, pk) }
@@ -165,7 +169,7 @@ private fun ChatsTab(graph: AppGraph, h: Household, open: (Screen) -> Unit) {
         }
         // Like Signal's message requests: what is waiting on you comes first. (An invitation this
         // phone's own room sent for its own child is passed on by itself, so it is not shown.)
-        items(h.data.invites.filter { !(it.forChild != null && it.sender == h.me) }, key = { "i" + it.id }) { invite ->
+        items(data.invites, key = { "i" + it.id }) { invite ->
             Waiting(
                 when {
                     invite.forChild != null -> "${names(invite.sender)} invites ${names(invite.forChild!!)} to ${invite.envelope.name}. Saying yes passes it to ${names(invite.forChild!!)}'s phone, and lists you as their guardian there."
