@@ -79,7 +79,12 @@ async function startHousehold(identity: KincludeSigner, name?: string, kind?: Ki
 // ---------------------------------------------------------------- calls
 
 const browserCalls: CallEnvironment = {
-  createPeerConnection: (config) => new RTCPeerConnection(config) as unknown as ReturnType<CallEnvironment['createPeerConnection']>,
+  createPeerConnection: (config) => {
+    const pc = new RTCPeerConnection(config)
+    // For the browser tests' diagnostics: the dev build keeps its connections in reach.
+    if (import.meta.env.DEV) ((globalThis as { __kincludePcs?: RTCPeerConnection[] }).__kincludePcs ??= []).push(pc)
+    return pc as unknown as ReturnType<CallEnvironment['createPeerConnection']>
+  },
   getUserMedia: async (c) => {
     if (!navigator.mediaDevices?.getUserMedia) throw new Error('This browser cannot reach a microphone or camera here.')
     return navigator.mediaDevices.getUserMedia(c)

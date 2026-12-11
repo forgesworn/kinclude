@@ -6,6 +6,24 @@ async function playing(page: Page): Promise<boolean> {
     .some((v) => v.videoWidth > 0 && !v.paused))
 }
 
+/** What each of a page's connections is doing, for a failure's log. */
+async function connections(page: Page): Promise<string> {
+  return page.evaluate(async () => {
+    const pcs = (globalThis as { __kincludePcs?: RTCPeerConnection[] }).__kincludePcs ?? []
+    const out: string[] = []
+    for (const pc of pcs) {
+      const stats = await pc.getStats()
+      let frames = 0
+      stats.forEach((r) => { if (r.type === 'inbound-rtp' && r.kind === 'video') frames += r.framesDecoded ?? 0 })
+      const sections = pc.getTransceivers().map((t) => `${t.mid}:${t.receiver.track.kind}:${t.direction}/${t.currentDirection}:send=${t.sender.track?.kind ?? '-'}:recv=${t.receiver.track.readyState}${t.receiver.track.muted ? ',muted' : ''}`)
+      out.push(`${pc.connectionState} ${pc.signalingState} frames=${frames} [${sections.join(' ')}]`)
+    }
+    const videos = [...document.querySelectorAll<HTMLVideoElement>('[data-testid=remote-tile] video')]
+      .map((v) => `video w=${v.videoWidth} paused=${v.paused} tracks=${(v.srcObject as MediaStream | null)?.getTracks().map((t) => `${t.kind}:${t.readyState}${t.muted ? ',muted' : ''}`).join(',') ?? 'none'}`)
+    return [...out, ...videos].join('\n  ')
+  })
+}
+
 test('a video call: Sam rings, Mum joins, and a guardian who can read joins in sight of everyone', async ({ browser }) => {
   const { mum, dad, sam } = await household(browser, 'Growing up')
 
@@ -19,8 +37,13 @@ test('a video call: Sam rings, Mum joins, and a guardian who can read joins in s
   await expect(sam.getByTestId('remote-tile')).toHaveCount(1)
   await expect(mum.getByTestId('remote-tile')).toHaveCount(1)
   // Real media flows both ways.
-  await expect.poll(() => playing(sam)).toBe(true)
-  await expect.poll(() => playing(mum)).toBe(true)
+  try {
+    await expect.poll(() => playing(sam)).toBe(true)
+    await expect.poll(() => playing(mum)).toBe(true)
+  } catch (err) {
+    for (const [who, page] of [['sam', sam], ['mum', mum], ['dad', dad]] as const) console.log(who, await connections(page))
+    throw err
+  }
 
   // Dad can read the room at Growing up, so he can join, and is told that
   // Sam will see it. Sam does.
