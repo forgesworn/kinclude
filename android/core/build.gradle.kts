@@ -34,5 +34,9 @@ tasks.test {
     useJUnit()
     // The TypeScript library's wire vectors, the cross-implementation check.
     systemProperty("kinclude.vectors", rootProject.file("../vectors/kinclude-vectors.json").absolutePath)
-    testLogging { events("passed", "failed", "skipped") }
+    testLogging {
+        events("passed", "failed", "skipped")
+        // A failure's message and cause in CI's log, not only its class.
+        exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
+    }
 }

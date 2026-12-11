@@ -43,7 +43,11 @@ private class FakeBunker(private val relay: MemoryRelay, val secret: String? = "
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val transport = relay.connect()
 
-    init { transport.subscribe(listOf(Filter.of(NIP46_KIND, p = bunker)), { e -> scope.launch { answer(e) } }) }
+    init {
+        transport.subscribe(listOf(Filter.of(NIP46_KIND, p = bunker)), { e ->
+            scope.launch { try { answer(e) } catch (t: Throwable) { System.err.println("FakeBunker failed on ${e.id.take(8)}: $t") } }
+        })
+    }
 
     private suspend fun reply(to: String, body: JsonObject) {
         val content = Nip44.encrypt(body.toString(), Nip44.conversationKey(bunkerSk, to.hexToBytes()))
