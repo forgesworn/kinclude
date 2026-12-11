@@ -14,6 +14,8 @@ export default defineConfig({
     baseURL: `http://localhost:${appPort}/`,
     ...devices['Pixel 7'],
     trace: 'retain-on-failure',
+    // Stable Chrome: Playwright's Chromium 153 crashes a tab when a call's video starts in CI.
+    channel: 'chrome',
     // Calls: Chromium's fake camera and microphone, with no prompt.
     permissions: ['camera', 'microphone'],
     launchOptions: { args: ['--use-fake-ui-for-media-stream', '--use-fake-device-for-media-stream'] },

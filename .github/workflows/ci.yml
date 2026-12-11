@@ -25,7 +25,7 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - run: npm run build
-      - run: npx playwright install --with-deps chromium
+      - run: npx playwright install --with-deps chrome
       - run: npm run test:e2e
       # A failed browser test keeps its trace: open it with `npx playwright show-trace`.
       - if: failure()
