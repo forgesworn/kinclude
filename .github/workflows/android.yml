@@ -74,7 +74,7 @@ jobs:
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
       - name: Start the offline relay
-        run: nohup node test/ws-relay.mjs 7788 > relay.log 2>&1 &
+        run: KINCLUDE_RELAY_LOG=1 nohup node test/ws-relay.mjs 7788 > relay.log 2>&1 &
       - uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 34
@@ -85,8 +85,9 @@ jobs:
           disable-animations: true
           emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -camera-front none
           working-directory: android
-          # On failure, the app's crash and log lines go into the job log.
-          script: ./gradlew :app:connectedDebugAndroidTest --console=plain || (adb logcat -d '*:E' System.err:W | grep -v -E "WifiService|Wifi|Telephony|GmsCore|chromium|BackupHelper" | tail -250; exit 1)
+          # On failure, the app's crash and log lines, what each phone said to
+          # the relay and what the relay saw go into the job log.
+          script: ./gradlew :app:connectedDebugAndroidTest --console=plain || (adb logcat -d '*:E' System.err:W | grep -v -E "WifiService|Wifi|Telephony|GmsCore|chromium|BackupHelper" | tail -250; echo "--- phone relay log"; adb logcat -d | grep KincludeRelay | tail -300; echo "--- relay log"; tail -300 ../relay.log; exit 1)
       - if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -94,3 +95,4 @@ jobs:
           path: |
             android/app/build/outputs/connected_android_test_additional_output/
             android/app/build/reports/androidTests/
+            relay.log

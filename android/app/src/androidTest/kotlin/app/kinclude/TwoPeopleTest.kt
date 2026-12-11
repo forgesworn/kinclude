@@ -35,6 +35,8 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 class TwoPeopleTest {
     init {
+        // Every subscription and event into logcat, for when CI cannot deliver.
+        System.setProperty("kinclude.relay.verbose", "true")
         ApplicationProvider.getApplicationContext<Context>().getSharedPreferences("kinclude", Context.MODE_PRIVATE).edit()
             .putString("relays", RELAY).putString("ice", "stun:127.0.0.1:9").commit()
     }

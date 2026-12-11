@@ -27,6 +27,8 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 class FirstRunTest {
     init {
+        // Every subscription and event into logcat, for when CI cannot deliver.
+        System.setProperty("kinclude.relay.verbose", "true")
         // Before the activity starts: this phone uses the offline relay.
         val context = ApplicationProvider.getApplicationContext<Context>()
         context.getSharedPreferences("kinclude", Context.MODE_PRIVATE).edit()
