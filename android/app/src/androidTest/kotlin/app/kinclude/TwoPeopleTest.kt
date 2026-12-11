@@ -54,7 +54,7 @@ class TwoPeopleTest {
         waitFor("Whose phone is this?")
         compose.screenshot("1-setup")
         compose.onNode(hasSetTextAction() and hasText("Name shown to your family")).performScrollTo().performTextInput("Nan")
-        compose.onNodeWithText("Start").performScrollTo().performClick()
+        compose.onNodeWithText("Keep a key on this phone").performScrollTo().performClick()
         waitFor("No chats yet")
         val nan = graph.household.value!!.me
 

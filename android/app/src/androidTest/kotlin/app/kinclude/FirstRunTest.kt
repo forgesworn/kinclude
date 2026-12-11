@@ -45,10 +45,8 @@ class FirstRunTest {
     @Test fun setUpMakeARoomAndSayHello() {
         waitFor("Whose phone is this?")
         compose.onNode(hasSetTextAction() and hasText("Name shown to your family")).performScrollTo().performTextInput("Mum")
-        // The button, by its exact label: "Start" when no signer app is
-        // installed, as on the emulator.
-        val keep = compose.onAllNodesWithText("Keep a key on this phone").fetchSemanticsNodes().isNotEmpty()
-        compose.onNodeWithText(if (keep) "Keep a key on this phone" else "Start").performScrollTo().performClick()
+        // A key kept on the phone: the button keeps one label whether or not a signer app is installed.
+        compose.onNodeWithText("Keep a key on this phone").performScrollTo().performClick()
         waitFor("No chats yet")
         compose.onNodeWithContentDescription("New room").performClick()
         compose.onNode(hasSetTextAction() and hasText("Name, e.g. Home")).performTextInput("Home")
