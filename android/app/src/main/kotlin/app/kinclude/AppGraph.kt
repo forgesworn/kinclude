@@ -7,6 +7,7 @@ import app.kinclude.core.RoomCall
 import app.kinclude.data.FileHouseholdStore
 import app.kinclude.data.IdentityStore
 import app.kinclude.net.RelayPool
+import app.kinclude.call.DEFAULT_STUN_SERVER
 import app.kinclude.call.WebRtcCalls
 import app.kinclude.notify.KincludeService
 import app.kinclude.notify.Notifier
@@ -179,7 +180,7 @@ class AppGraph(private val context: Context) {
             identities.restore(saved)
         }
         if (c.relays.isNotEmpty()) relays = c.relays
-        if (c.callServers.isNotEmpty()) iceServers = c.callServers
+        c.callServers?.let { iceServers = it }
         open(identities.load()!!)
         backedUp() // after opening, so the rooms it counts are the ones the backup brought back
     }
@@ -212,6 +213,6 @@ class AppGraph(private val context: Context) {
 
     companion object {
         val DEFAULT_RELAYS = listOf("wss://relay.primal.net", "wss://relay.snort.social", "wss://relay.damus.io")
-        val DEFAULT_ICE = listOf("stun:stun.cloudflare.com:3478")
+        val DEFAULT_ICE = listOf(DEFAULT_STUN_SERVER)
     }
 }

@@ -2,6 +2,8 @@ package app.kinclude.ui
 
 import android.content.Intent
 import android.graphics.Bitmap
+import app.kinclude.call.DEFAULT_STUN_SERVER
+import app.kinclude.call.withStunServers
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -310,9 +312,16 @@ private fun ThisPhone(graph: AppGraph, h: Household) {
         Text("Relays", fontWeight = FontWeight.SemiBold)
         OutlinedTextField(relays, { relays = it }, Modifier.fillMaxWidth(), textStyle = MaterialTheme.typography.bodySmall, keyboardOptions = Addresses)
         Text("Call servers", fontWeight = FontWeight.SemiBold)
-        Text("Starting calls needs a TURN server, your own or one a friend shares: without one, too many calls never connect. Put each server on its own line, with its username and password after the address. Without one you can still join calls others start.",
+        Text("STUN helps calls connect directly. The server sees your public IP address, port and when you connect to it. It carries no call audio or video.",
             style = MaterialTheme.typography.bodySmall)
-        OutlinedTextField(ice, { ice = it }, Modifier.fillMaxWidth(), textStyle = MaterialTheme.typography.bodySmall, keyboardOptions = Addresses)
+        Text("The default STUN server is Cloudflare ($DEFAULT_STUN_SERVER). You can replace it with one you trust, or remove it.",
+            style = MaterialTheme.typography.bodySmall)
+        Text("Starting calls needs a TURN server, your own or one a friend shares: without one, too many calls never connect. Put each server on its own line, with the username and password after each TURN address. Without one you can still join calls others start.",
+            style = MaterialTheme.typography.bodySmall)
+        OutlinedTextField(ice, { ice = it }, Modifier.fillMaxWidth(), label = { Text("Server addresses") },
+            textStyle = MaterialTheme.typography.bodySmall, keyboardOptions = Addresses)
+        OutlinedButton({ ice = withStunServers(ice, emptyList()) }) { Text("Remove STUN") }
+        OutlinedButton({ ice = withStunServers(ice, listOf(DEFAULT_STUN_SERVER)) }) { Text("Use default STUN") }
         var relayOnly by remember { mutableStateOf(graph.relayOnly) }
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             Column(Modifier.weight(1f)) {
