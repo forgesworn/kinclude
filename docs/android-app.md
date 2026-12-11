@@ -100,8 +100,13 @@ in the same plain words as the site, and nowhere else.
   invitation; a family relay's sign-in), so the signer must be reachable
   then, not all the time. A signer that answers `auth_url` has its page
   opened, https only.
-- **A child's phone** signs with the child's dependant identity, through
-  the guardian's My Signet.
+- **A child's phone** signs with the child's dependant identity: My Signet
+  on the child's phone, backed by the family Heartwood, over NIP-55, or any
+  signer by its link or by scanning Kinclude's code. A child's signer is
+  asked for signatures only (room credentials, statements, relay
+  sign-in), never NIP-44 (`DependantSigner`); My Signet's gate may put a
+  signature to a parent first. Pairing with a parent in Kinclude stays, as
+  My Signet does not tell apps who a child's guardian is.
 
 ## What comes from KithMoot's Android client
 

@@ -12,6 +12,8 @@ android {
 
     defaultConfig {
         applicationId = "app.kinclude"
+        // A trial build beside the installed app, keeping its data: -Pkinclude.idSuffix=.trial
+        (project.findProperty("kinclude.idSuffix") as String?)?.let { applicationIdSuffix = it }
         minSdk = 26
         targetSdk = 35
         versionCode = 6

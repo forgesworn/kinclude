@@ -13,9 +13,9 @@ import type { KincludeSigner } from './signer.js'
  * A device key per room, so relays cannot link one person's rooms by the
  * key that signs their messages; and an inbox key, which a child's phone
  * gives its guardians at pairing so they can forward the child's
- * invitations to it. A child's identity cannot decrypt anything (My Signet
- * refuses NIP-44 to a dependant), so this is the only way anything sealed
- * reaches a child's phone.
+ * invitations to it. Kinclude never asks a child's identity to decrypt
+ * anything (My Signet would put each request to the guardian), so this is
+ * the only way anything sealed reaches a child's phone.
  */
 export const DEVICE_KEY_INFO = 'kinclude/v1/room-device:'
 export const INBOX_KEY_INFO = 'kinclude/v1/inbox'

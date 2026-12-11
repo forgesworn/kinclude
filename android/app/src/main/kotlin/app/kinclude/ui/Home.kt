@@ -162,11 +162,12 @@ private fun ChatsTab(graph: AppGraph, h: Household, open: (Screen) -> Unit) {
                 no = null,
             )
         }
-        // The key and rooms live only on this phone: say so until a backup holds them.
+        // The rooms (and a kept key) live only on this phone: say so until a backup holds them.
         if (graph.needsBackup()) item(key = "backup") {
             var open by remember { mutableStateOf(false) }
             Waiting(
-                "Back up this phone. Your key and rooms are kept only here: if it is lost or reset without a backup, they are gone.",
+                if (graph.signedBy == "key") "Back up this phone. Your key and rooms are kept only here: if it is lost or reset without a backup, they are gone."
+                else "Back up this phone. Your key is safe in your signer, but your rooms are kept only here: if the phone is lost or reset without a backup, they are gone.",
                 yes = "Back up" to { open = true },
                 no = null,
             )

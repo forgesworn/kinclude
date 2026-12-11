@@ -8,7 +8,7 @@ cd "$(dirname "$0")/.."
 KS=${KINCLUDE_TEST_KS:-$HOME/.android/kinclude-test.jks}
 SDK=${ANDROID_HOME:-$HOME/Android/Sdk}
 BT=$(ls -d "$SDK"/build-tools/* | sort -V | tail -1)
-./gradlew -q :app:assembleRelease
+./gradlew -q :app:assembleRelease ${KINCLUDE_GRADLE_ARGS:-}
 VERSION=$(sed -n 's/.*versionName = "\(.*\)".*/\1/p' app/build.gradle.kts)
 OUT=${1:-../kinclude-$VERSION-familytest.apk}
 TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT

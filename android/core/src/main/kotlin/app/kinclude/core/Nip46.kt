@@ -31,6 +31,9 @@ const val NIP46_KIND = 24133
 const val NIP46_PERMISSIONS =
     "sign_event:$KIND_DEVICE_CREDENTIAL,sign_event:13,sign_event:22242,sign_event:30078,nip44_encrypt,nip44_decrypt"
 
+/** What a child's phone asks for: signatures only. Nothing on a child's path seals. */
+const val NIP46_CHILD_PERMISSIONS = "sign_event:$KIND_DEVICE_CREDENTIAL,sign_event:22242,sign_event:30078"
+
 class Nip46Exception(message: String) : IllegalStateException(message)
 
 /** A `bunker://` link: the signer's key, its relays, and an optional one-time secret. */
@@ -59,11 +62,11 @@ data class BunkerLink(val signer: String, val relays: List<String>, val secret: 
 data class NostrConnect(val clientSecretKey: ByteArray, val relays: List<String>, val secret: String) {
     val clientPubkey: String get() = Schnorr.publicKeyHex(clientSecretKey)
 
-    fun uri(name: String = "Kinclude"): String = buildString {
+    fun uri(name: String = "Kinclude", perms: String = NIP46_PERMISSIONS): String = buildString {
         append("nostrconnect://").append(clientPubkey).append('?')
         append(relays.joinToString("&") { "relay=" + enc(it) })
         append("&secret=").append(enc(secret))
-        append("&perms=").append(enc(NIP46_PERMISSIONS))
+        append("&perms=").append(enc(perms))
         append("&name=").append(enc(name))
     }
 
@@ -184,8 +187,8 @@ class Nip46Signer(
 
     companion object {
         /** Connects with a `bunker://` link: `connect`, then asks which key the signer holds. */
-        suspend fun connect(link: BunkerLink, session: Nip46Session, timeoutMs: Long = 120_000): Nip46Signer {
-            val ok = session.request(link.signer, "connect", listOf(link.signer, link.secret ?: "", NIP46_PERMISSIONS), timeoutMs)
+        suspend fun connect(link: BunkerLink, session: Nip46Session, timeoutMs: Long = 120_000, perms: String = NIP46_PERMISSIONS): Nip46Signer {
+            val ok = session.request(link.signer, "connect", listOf(link.signer, link.secret ?: "", perms), timeoutMs)
             if (ok != "ack" && ok != link.secret) throw Nip46Exception("Your signer did not accept the connection.")
             return Nip46Signer(session, link.signer, publicKey(session, link.signer, timeoutMs), link.relays)
         }

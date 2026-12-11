@@ -203,25 +203,26 @@ class AppGraph(private val context: Context) {
     }
 
     /** Sign in with My Signet (or another NIP-55 signer app): the key stays there. */
-    suspend fun setUpWithSigner(name: String, packageName: String) {
+    suspend fun setUpWithSigner(child: Boolean, name: String, packageName: String) {
         val bridge = signerBridge ?: throw app.kinclude.data.SignerException("Kinclude is not on screen.")
-        val signer = app.kinclude.data.Nip55Signer.connect(context, bridge, packageName) { signerBridge }
-        open(identities.createWithSigner(name, packageName, signer.pubkey))
+        val signer = app.kinclude.data.Nip55Signer.connect(context, bridge, packageName, { signerBridge }, child)
+        open(identities.createWithSigner(child, name, packageName, signer.pubkey))
     }
 
     /**
      * Sign in with a signer on another device, from its `bunker://` link: My Signet on another
      * phone, a Heartwood, or any NIP-46 bunker. The key stays there.
      */
-    suspend fun setUpWithBunker(name: String, text: String) {
+    suspend fun setUpWithBunker(child: Boolean, name: String, text: String) {
         val link = app.kinclude.core.BunkerLink.parse(text)
             ?: throw app.kinclude.core.Nip46Exception("That is not a signer link. It starts with bunker:// and names a relay.")
         val clientKey = dev.forgesworn.kithmoot.crypto.Entropy.bytes(32)
         val p = RelayPool(link.relays)
         val session = app.kinclude.core.Nip46Session(clientKey, p, onAuthUrl = ::openApproval)
         try {
-            val signer = app.kinclude.core.Nip46Signer.connect(link, session)
-            open(identities.createWithBunker(name, signer.pubkey, signer.signer, clientKey.toHex(), link.relays))
+            val signer = app.kinclude.core.Nip46Signer.connect(link, session,
+                perms = if (child) app.kinclude.core.NIP46_CHILD_PERMISSIONS else app.kinclude.core.NIP46_PERMISSIONS)
+            open(identities.createWithBunker(child, name, signer.pubkey, signer.signer, clientKey.toHex(), link.relays))
         } finally { session.close(); p.close() }
     }
 
@@ -229,12 +230,12 @@ class AppGraph(private val context: Context) {
     fun nostrConnectCode(): app.kinclude.core.NostrConnect = app.kinclude.core.NostrConnect.create(relays)
 
     /** Waits for a signer to answer [code], then signs in with it. */
-    suspend fun setUpWithNostrConnect(name: String, code: app.kinclude.core.NostrConnect) {
+    suspend fun setUpWithNostrConnect(child: Boolean, name: String, code: app.kinclude.core.NostrConnect) {
         val p = RelayPool(code.relays)
         val session = app.kinclude.core.Nip46Session(code.clientSecretKey, p, onAuthUrl = ::openApproval)
         try {
             val signer = app.kinclude.core.Nip46Signer.accept(code, session)
-            open(identities.createWithBunker(name, signer.pubkey, signer.signer, code.clientSecretKey.toHex(), code.relays))
+            open(identities.createWithBunker(child, name, signer.pubkey, signer.signer, code.clientSecretKey.toHex(), code.relays))
         } finally { session.close(); p.close() }
     }
 

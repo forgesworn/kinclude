@@ -7,6 +7,7 @@ import app.kinclude.core.HouseholdData
 import app.kinclude.core.HouseholdJson
 import app.kinclude.core.HouseholdStore
 import app.kinclude.core.KincludeSigner
+import app.kinclude.core.DependantSigner
 import app.kinclude.core.LocalSigner
 import dev.forgesworn.kithmoot.crypto.Entropy
 import dev.forgesworn.kithmoot.crypto.hexToBytes
@@ -107,34 +108,38 @@ class IdentityStore(context: Context) {
         return saved
     }
 
-    fun createWithSigner(name: String, packageName: String, pubkey: String): Saved {
-        val saved = Saved(false, clean(name), signerPackage = packageName, pubkey = pubkey)
-        sealed.write(listOf("adult", saved.name, "nip55", packageName, pubkey).joinToString("\n"))
+    fun createWithSigner(child: Boolean, name: String, packageName: String, pubkey: String): Saved {
+        val saved = Saved(child, clean(name), signerPackage = packageName, pubkey = pubkey)
+        restore(saved)
         return saved
     }
 
-    fun createWithBunker(name: String, pubkey: String, signer: String, clientKey: String, relays: List<String>): Saved {
-        val saved = Saved(false, clean(name), pubkey = pubkey, bunkerSigner = signer, bunkerClientKey = clientKey, bunkerRelays = relays)
+    fun createWithBunker(child: Boolean, name: String, pubkey: String, signer: String, clientKey: String, relays: List<String>): Saved {
+        val saved = Saved(child, clean(name), pubkey = pubkey, bunkerSigner = signer, bunkerClientKey = clientKey, bunkerRelays = relays)
         restore(saved)
         return saved
     }
 
     /** Puts an identity from a backup in place. */
     fun restore(saved: Saved) {
+        val who = if (saved.child) "child" else "adult"
         val lines = when {
-            saved.secretKey != null -> listOf(if (saved.child) "child" else "adult", clean(saved.name), saved.secretKey)
-            saved.bunkerSigner != null -> listOf("adult", clean(saved.name), "nip46", saved.pubkey!!, saved.bunkerSigner,
+            saved.secretKey != null -> listOf(who, clean(saved.name), saved.secretKey)
+            saved.bunkerSigner != null -> listOf(who, clean(saved.name), "nip46", saved.pubkey!!, saved.bunkerSigner,
                 saved.bunkerClientKey!!, saved.bunkerRelays.joinToString(" "))
-            else -> listOf("adult", clean(saved.name), "nip55", saved.signerPackage!!, saved.pubkey!!)
+            else -> listOf(who, clean(saved.name), "nip55", saved.signerPackage!!, saved.pubkey!!)
         }
         sealed.write(lines.joinToString("\n"))
     }
 
-    /** [bunker] builds the signer for an identity held on another device. */
-    fun signer(saved: Saved, context: Context, bridge: () -> SignerBridge?, bunker: (Saved) -> KincludeSigner): KincludeSigner = when {
-        saved.secretKey != null -> LocalSigner(saved.secretKey.hexToBytes(), dependant = saved.child)
-        saved.bunkerSigner != null -> bunker(saved)
-        else -> Nip55Signer(saved.pubkey!!, saved.signerPackage!!, context, bridge)
+    /**
+     * [bunker] builds the signer for an identity held on another device. A child's signer is
+     * wrapped so it is never asked for NIP-44 ([DependantSigner]).
+     */
+    fun signer(saved: Saved, context: Context, bridge: () -> SignerBridge?, bunker: (Saved) -> KincludeSigner): KincludeSigner {
+        if (saved.secretKey != null) return LocalSigner(saved.secretKey.hexToBytes(), dependant = saved.child)
+        val held = if (saved.bunkerSigner != null) bunker(saved) else Nip55Signer(saved.pubkey!!, saved.signerPackage!!, context, bridge)
+        return if (saved.child) DependantSigner(held) else held
     }
 
     fun delete() = sealed.delete()

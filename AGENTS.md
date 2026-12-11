@@ -27,8 +27,9 @@ marketing site in `sites/kinclude/`. Read `docs/design.md` for why and
 - Every honesty rule (receipt before reading, notice before opening,
   banners from signed state) is a test. A change that weakens one needs its
   test changed in the same commit, with the reason.
-- A child's signer refuses NIP-44 (`dependantSigner`), as My Signet does
-  for a dependant. Nothing on a child's path may need it.
+- A child's signer is never asked for NIP-44 (`dependantSigner` in
+  TypeScript, `DependantSigner` in Kotlin): My Signet would put each
+  request to the child's guardian. Nothing on a child's path may need it.
 - `vectors/kinclude-vectors.json` changes only through `npm run vectors`.
 
 ## Common Pitfalls

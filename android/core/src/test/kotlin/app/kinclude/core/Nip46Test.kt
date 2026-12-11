@@ -145,6 +145,22 @@ class Nip46Test {
         assertEquals(listOf("https://signer.example/approve"), pages)
     }
 
+    @Test fun aChildsSignerIsNeverAskedToSeal() = runBlocking<Unit> {
+        val relay = newRelay()
+        val b = FakeBunker(relay)
+        val child = DependantSigner(Nip46Signer.connect(BunkerLink.parse(link(b))!!, Nip46Session(Entropy.bytes(32), relay.connect())))
+        assertEquals(b.user, child.pubkey)
+        assertTrue(Events.verify(child.signEvent(1, 1, emptyList(), "")))
+        assertThrows(SealRefused::class.java) { runBlocking { child.nip44Encrypt(b.user, "x") } }
+        assertThrows(SealRefused::class.java) { runBlocking { child.nip44Decrypt(b.user, "x") } }
+        assertEquals(listOf("connect", "get_public_key", "sign_event"), b.methods)
+    }
+
+    @Test fun aKeyKeptForAChildStillRefusesToSeal() = runBlocking<Unit> {
+        val kept = LocalSigner(Entropy.bytes(32), dependant = true)
+        assertThrows(SealRefused::class.java) { runBlocking { kept.nip44Encrypt(kept.pubkey, "x") } }
+    }
+
     @Test fun aSignerThatNeverAnswersTimesOut() = runBlocking<Unit> {
         val relay = newRelay()
         val b = FakeBunker(relay)

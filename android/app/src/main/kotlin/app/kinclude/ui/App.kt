@@ -106,31 +106,30 @@ private fun Setup(graph: AppGraph) {
         val signers = remember { app.kinclude.data.installedSigners(context) }
         val scope = androidx.compose.runtime.rememberCoroutineScope()
         var error by remember { mutableStateOf<String?>(null) }
-        if (!child && signers.isNotEmpty()) {
+        if (signers.isNotEmpty()) {
             for (s in signers) Button(
                 {
                     error = null
-                    scope.launch { runCatching { graph.setUpWithSigner(name, s.packageName) }.onFailure { error = it.message } }
+                    scope.launch { runCatching { graph.setUpWithSigner(child, name, s.packageName) }.onFailure { error = it.message } }
                 },
                 Modifier.fillMaxWidth().height(52.dp), enabled = name.isNotBlank(),
             ) { Text("Sign in with ${s.label}") }
-            Text("Your key stays in ${signers.first().label}. Kinclude asks it each time it needs to sign or open something.",
+            Text(if (child) "The child's key stays with ${signers.first().label} (on a child's phone, My Signet asks the family Heartwood). Kinclude asks only for signatures, and ${signers.first().label} may put some to a parent."
+                else "Your key stays in ${signers.first().label}. Kinclude asks it each time it needs to sign or open something.",
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         }
-        if (!child) {
-            OtherDeviceSigner(graph, name)
-            Text("Or, just trying it out:", style = MaterialTheme.typography.labelLarge)
-        }
+        OtherDeviceSigner(graph, name, child)
+        Text("Or, just trying it out:", style = MaterialTheme.typography.labelLarge)
         Text(
-            if (child) "This phone keeps the child's key, sealed by Android's keystore. Signing through a guardian's My Signet comes next."
+            if (child) "A key kept on this phone for the child, sealed by Android's keystore. A family should use My Signet, so the child's key is never on the phone."
             else "A key kept on this phone, sealed by Android's keystore. A family should use My Signet, so the key is never on the phone.",
             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         val setupError by graph.setupError.collectAsStateWithLifecycle()
         setupError?.let { Text("That did not work: $it", color = MaterialTheme.colorScheme.error) }
         androidx.compose.material3.OutlinedButton({ graph.setUp(child, name) }, Modifier.fillMaxWidth().height(52.dp), enabled = name.isNotBlank()) {
-            Text(if (!child) "Keep a key on this phone" else "Start")
+            Text("Keep a key on this phone")
         }
         Spacer(Modifier.height(8.dp))
         Text("Had Kinclude on another phone?", style = MaterialTheme.typography.titleMedium)
@@ -143,7 +142,7 @@ private fun Setup(graph: AppGraph) {
  * it to scan. My Signet on another phone, a Heartwood, or any bunker.
  */
 @Composable
-private fun OtherDeviceSigner(graph: AppGraph, name: String) {
+private fun OtherDeviceSigner(graph: AppGraph, name: String, child: Boolean) {
     var open by rememberSaveable { mutableStateOf(false) }
     var link by rememberSaveable { mutableStateOf("") }
     var code by remember { mutableStateOf<app.kinclude.core.NostrConnect?>(null) }
@@ -165,19 +164,19 @@ private fun OtherDeviceSigner(graph: AppGraph, name: String) {
                 OutlinedTextField(link, { link = it.trim(); error = null }, Modifier.fillMaxWidth(), label = { Text("Its link (bunker://…)") }, singleLine = true, enabled = !busy)
                 Button({
                     error = null; busy = true
-                    scope.launch { runCatching { graph.setUpWithBunker(name, link) }.onFailure { error = it.message }; busy = false }
+                    scope.launch { runCatching { graph.setUpWithBunker(child, name, link) }.onFailure { error = it.message }; busy = false }
                 }, Modifier.fillMaxWidth(), enabled = !busy && name.isNotBlank() && link.isNotBlank()) { Text(if (busy) "Waiting for your signer…" else "Connect") }
                 androidx.compose.material3.TextButton({
                     error = null
                     val made = graph.nostrConnectCode()
                     code = made; busy = true
                     scope.launch {
-                        runCatching { graph.setUpWithNostrConnect(name, made) }.onFailure { error = it.message }
+                        runCatching { graph.setUpWithNostrConnect(child, name, made) }.onFailure { error = it.message }
                         busy = false; code = null
                     }
                 }, enabled = !busy && name.isNotBlank()) { Text("Or show a code for it to scan") }
             } else {
-                val uri = remember(c) { c.uri() }
+                val uri = remember(c) { c.uri(perms = if (child) app.kinclude.core.NIP46_CHILD_PERMISSIONS else app.kinclude.core.NIP46_PERMISSIONS) }
                 val bitmap = remember(uri) { qr(uri).asImageBitmap() }
                 androidx.compose.foundation.Image(bitmap, "Code for your signer", Modifier.fillMaxWidth().aspectRatio(1f))
                 Text("Scan this with your signer, or copy it there. Waiting for it to answer…", style = MaterialTheme.typography.bodySmall)

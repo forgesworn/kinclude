@@ -18,7 +18,8 @@ val now: () -> Long = { Clock.t }
 
 class Person(val name: String, child: Boolean = false) {
     val sk: ByteArray = Entropy.bytes(32)
-    val signer = LocalSigner(sk, dependant = child)
+    /** A child signs through a signer that could seal (as My Signet can, gated), wrapped so it is never asked to. */
+    val signer: KincludeSigner = if (child) DependantSigner(LocalSigner(sk)) else LocalSigner(sk)
     val pk: String get() = signer.pubkey
 }
 

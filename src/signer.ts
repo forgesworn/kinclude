@@ -39,9 +39,10 @@ export function localSigner(sk: Uint8Array): KincludeSigner {
   }
 }
 
-/** A signer that refuses NIP-44, as My Signet does for a dependant below
- *  full autonomy. What every test of a child's device uses, so nothing in
- *  the child's path can quietly come to depend on it. */
+/** A signer that refuses NIP-44: Kinclude never asks a child's signer for
+ *  it (My Signet would put each request to the child's guardian). What every
+ *  test of a child's device uses, so nothing in the child's path can
+ *  quietly come to depend on it. */
 export function dependantSigner(sk: Uint8Array): KincludeSigner {
   const identity = localIdentity(sk)
   return { pubkey: identity.pubkey, signEvent: identity.signEvent }

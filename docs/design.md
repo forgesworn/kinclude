@@ -126,7 +126,7 @@ guardians. Rules below are stated per child and compose.
 
 ## 5. Identity and keys
 
-### 5.1 The child's key — open decision
+### 5.1 The child's key
 
 Two shapes exist in the suite:
 
@@ -150,6 +150,21 @@ protocol, because the room only ever sees the device key.
 Consequence of (a): a dependant has no personal inbox and cannot receive
 anything addressed to their identity key. Every invitation for a child goes
 to a guardian (§6.3).
+
+*Decided (December 2026):* neither, as such: My Signet has since built a
+third shape, and Kinclude uses it. The child's key is derived from the
+guardian's seed and lives on the family Heartwood; My Signet on the
+child's own phone, paired with the guardian in person (four check words
+read aloud), signs for the child through the Heartwood, and every request
+passes the child's gate (autonomy stage and the guardian's rules). Apps on
+the child's phone sign in to it like any signer: NIP-55 on the phone, or a
+`nostrconnect://` code it scans. Kinclude never asks a child's signer for
+NIP-44 (the gate would put each request to the guardian), so the child
+still has no personal inbox and invitations still go through a guardian.
+
+My Signet does not tell an app who a child's guardian is, so Kinclude's own
+in-person pairing stays. Without a Heartwood a child's phone keeps a key of
+its own, sealed on the phone.
 
 ### 5.2 Keys a device holds
 

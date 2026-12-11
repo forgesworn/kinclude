@@ -43,9 +43,10 @@ fun installedSigners(context: Context): List<InstalledSigner> {
         .sortedBy { if (it.label.contains("Signet", ignoreCase = true)) "0" else it.label.lowercase() }
 }
 
-private fun permissions(): String = JsonArray(
-    listOf(30078, 20460, 13).map { kind -> buildJsonObject { put("type", "sign_event"); put("kind", kind) } } +
-        listOf(buildJsonObject { put("type", "nip44_encrypt") }, buildJsonObject { put("type", "nip44_decrypt") }),
+/** What Kinclude asks the signer for; a child's phone asks for signatures only, never NIP-44. */
+private fun permissions(child: Boolean): String = JsonArray(
+    (if (child) listOf(30078, 20460, 22242) else listOf(30078, 20460, 22242, 13)).map { kind -> buildJsonObject { put("type", "sign_event"); put("kind", kind) } } +
+        (if (child) emptyList() else listOf(buildJsonObject { put("type", "nip44_encrypt") }, buildJsonObject { put("type", "nip44_decrypt") })),
 ).toString()
 
 private val HEX64 = Regex("^[0-9a-f]{64}$")
@@ -128,11 +129,11 @@ class Nip55Signer(
 
     companion object {
         /** Ask the signer app which key it holds; the person picks the account there. */
-        suspend fun connect(context: Context, bridge: SignerBridge, packageName: String, current: () -> SignerBridge?): Nip55Signer {
+        suspend fun connect(context: Context, bridge: SignerBridge, packageName: String, current: () -> SignerBridge?, child: Boolean = false): Nip55Signer {
             val intent = Intent(Intent.ACTION_VIEW, Uri.parse("$SCHEME:")).apply {
                 `package` = packageName
                 putExtra("type", "get_public_key")
-                putExtra("permissions", permissions())
+                putExtra("permissions", permissions(child))
             }
             val answer = bridge.request(intent) ?: throw SignerException("Sign-in was cancelled.")
             if (answer.getBooleanExtra("rejected", false)) throw SignerException("The signer app declined.")
