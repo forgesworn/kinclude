@@ -16,8 +16,8 @@ android {
         (project.findProperty("kinclude.idSuffix") as String?)?.let { applicationIdSuffix = it }
         minSdk = 26
         targetSdk = 35
-        versionCode = 6
-        versionName = "0.2.2"
+        versionCode = 7
+        versionName = "0.2.3"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         // Each emulator test starts from a phone that has never run Kinclude.
         testInstrumentationRunnerArguments["clearPackageData"] = "true"
