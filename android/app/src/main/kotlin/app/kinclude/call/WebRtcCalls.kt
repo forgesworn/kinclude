@@ -133,16 +133,18 @@ class WebRtcCalls(private val context: Context, private val log: (String) -> Uni
         override var onStateChange: (() -> Unit)? = null
         @Volatile private var remoteSet = false
 
+        private fun configuration(servers: List<IceServer>) = PeerConnection.RTCConfiguration(servers.map { s ->
+            PeerConnection.IceServer.builder(s.urls).apply {
+                s.username?.let { setUsername(it) }
+                s.credential?.let { setPassword(it) }
+            }.createIceServer()
+        }).apply {
+            sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
+            if (relayOnly) iceTransportsType = PeerConnection.IceTransportsType.RELAY
+        }
+
         private val pc: PeerConnection = requireNotNull(factory.createPeerConnection(
-            PeerConnection.RTCConfiguration(iceServers.map { s ->
-                PeerConnection.IceServer.builder(s.urls).apply {
-                    s.username?.let { setUsername(it) }
-                    s.credential?.let { setPassword(it) }
-                }.createIceServer()
-            }).apply {
-                sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
-                if (relayOnly) iceTransportsType = PeerConnection.IceTransportsType.RELAY
-            },
+            configuration(iceServers),
             object : PeerConnection.Observer {
                 override fun onSignalingChange(state: PeerConnection.SignalingState?) = Unit
                 override fun onIceConnectionChange(state: PeerConnection.IceConnectionState?) {
@@ -226,6 +228,13 @@ class WebRtcCalls(private val context: Context, private val log: (String) -> Uni
             log("received ${typeOf(o.getValue("candidate").jsonPrimitive.content)}")
             pc.addIceCandidate(IceCandidate(o["sdpMid"]?.jsonPrimitive?.content, o["sdpMLineIndex"]?.jsonPrimitive?.int ?: 0, o.getValue("candidate").jsonPrimitive.content))
         }
+
+        override val signaling: String get() = pc.signalingState().name.lowercase().replace('_', '-')
+        override fun setIceServers(servers: List<IceServer>) {
+            if (!pc.setConfiguration(configuration(servers))) log("call servers not taken")
+        }
+        override fun restartIce() { log("ice restart"); pc.restartIce() }
+        override suspend fun rollback() = set(true, "rollback", "")
 
         override val hasRemote: Boolean get() = remoteSet
         override val state: String get() = pc.connectionState().name.lowercase()

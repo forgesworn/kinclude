@@ -134,6 +134,17 @@ interface PeerConnectionPort {
     var onIceCandidate: ((String) -> Unit)?
     var onRemoteMedia: ((Any) -> Unit)?
     var onStateChange: (() -> Unit)?
+    /** The connection's negotiation state, in WebRTC's words: "stable",
+     *  "have-local-offer", "have-remote-offer" and so on. */
+    val signaling: String get() = "stable"
+    /** Call servers for the next gathering: a call server's login runs out
+     *  every few minutes, so a live call takes fresh ones. */
+    fun setIceServers(servers: List<IceServer>) {}
+    /** Gather again with the current call servers; the next offer carries
+     *  new ICE credentials. */
+    fun restartIce() {}
+    /** Drop an offer of our own that crossed one from the other phone. */
+    suspend fun rollback() {}
 }
 
 interface LocalMedia {
@@ -158,7 +169,7 @@ data class CallPeer(val device: String, val participant: String, val video: Bool
 class RoomCall(
     private val room: KincludeRoom,
     private val env: CallEnvironment,
-    private val iceServers: List<IceServer> = emptyList(),
+    iceServers: List<IceServer> = emptyList(),
     private val heartbeatMs: Long = 10_000,
     private val onChange: (() -> Unit)? = null,
 ) {
@@ -171,6 +182,7 @@ class RoomCall(
     @Volatile var cameraOff = false; private set
     @Volatile var ended: String? = null
     private var local: LocalMedia? = null
+    @Volatile private var iceServers: List<IceServer> = iceServers
 
     private val engine = Dispatchers.Default.limitedParallelism(1)
     private val scope = CoroutineScope(SupervisorJob() + engine)
@@ -328,6 +340,29 @@ class RoomCall(
         return peer
     }
 
+    /**
+     * New call servers, for example a fresh login from a shared server
+     * before the old one runs out. Every live connection takes them and
+     * restarts ICE, so a call through a server outlasts any one login.
+     */
+    suspend fun updateIceServers(servers: List<IceServer>) = withContext(engine) {
+        iceServers = servers
+        for (peer in peers.values.toList()) {
+            peer.pc.setIceServers(servers)
+            if (peer.pc.hasRemote) runCatching { restart(peer) }
+        }
+    }
+
+    private suspend fun restart(peer: Peer) {
+        // Mid-negotiation, the answer still to come settles it; the next
+        // login renewal restarts again.
+        if (peer.pc.signaling != "stable") return
+        peer.pc.restartIce()
+        val sdp = peer.pc.createOffer()
+        peer.pc.setLocal("offer", sdp)
+        send(peer.device, "offer", sdp = sdp)
+    }
+
     private suspend fun send(device: String, type: String, sdp: String? = null, candidate: String? = null) {
         val c = ctx()
         val call = id ?: return
@@ -368,7 +403,16 @@ class RoomCall(
         }
         runCatching {
             when (s.body.type) {
-                "offer" -> answer(peer, s.body)
+                "offer" -> {
+                    // Offers crossed (both phones restarting at once): the
+                    // phone that offered first in the call keeps its own,
+                    // the other gives way and answers.
+                    if (peer.pc.signaling == "have-local-offer") {
+                        if (c.device < s.from) return@runCatching
+                        peer.pc.rollback()
+                    }
+                    answer(peer, s.body)
+                }
                 "answer" -> { peer.pc.setRemote("answer", s.body.sdp!!); flushIce(peer) }
                 "ice" -> if (peer.pc.hasRemote) peer.pc.addIceCandidate(s.body.candidate!!) else peer.pendingIce += s.body.candidate!!
             }
