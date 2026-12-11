@@ -647,6 +647,7 @@ export class KincludeRoom {
       } catch (err) {
         console.error('kinclude: settle failed', err)
       }
+      if (this.closed) return
       this.roster.refresh()
       this.watchBells()
       this.opts.onChange?.()
@@ -704,6 +705,7 @@ export class KincludeRoom {
   }
 
   private watchBells(): void {
+    if (this.closed) return
     const keys = this.credential ? this.readingEpoch() : undefined
     if (!keys) { this.bellSub?.stop(); this.bellSub = undefined; return }
     const tags = callBellListenTags(keys.key, this.now())
