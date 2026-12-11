@@ -37,6 +37,8 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.kinclude.AppGraph
 import kotlinx.coroutines.launch
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.foundation.layout.aspectRatio
 
 /** Where the app is. A phone app with a handful of screens needs no more. */
 sealed interface Screen {
@@ -115,21 +117,74 @@ private fun Setup(graph: AppGraph) {
             Text("Your key stays in ${signers.first().label}. Kinclude asks it each time it needs to sign or open something.",
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+        }
+        if (!child) {
+            OtherDeviceSigner(graph, name)
             Text("Or, just trying it out:", style = MaterialTheme.typography.labelLarge)
         }
         Text(
             if (child) "This phone keeps the child's key, sealed by Android's keystore. Signing through a guardian's My Signet comes next."
-            else "Keep a key on this phone instead, sealed by Android's keystore. A family should use My Signet, so the key is never on the phone.",
+            else "A key kept on this phone, sealed by Android's keystore. A family should use My Signet, so the key is never on the phone.",
             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         val setupError by graph.setupError.collectAsStateWithLifecycle()
         setupError?.let { Text("That did not work: $it", color = MaterialTheme.colorScheme.error) }
         androidx.compose.material3.OutlinedButton({ graph.setUp(child, name) }, Modifier.fillMaxWidth().height(52.dp), enabled = name.isNotBlank()) {
-            Text(if (!child && signers.isNotEmpty()) "Keep a key on this phone" else "Start")
+            Text(if (!child) "Keep a key on this phone" else "Start")
         }
         Spacer(Modifier.height(8.dp))
         Text("Had Kinclude on another phone?", style = MaterialTheme.typography.titleMedium)
         RestoreButton(graph)
+    }
+}
+
+/**
+ * Sign in with a signer on another device (NIP-46): paste its bunker link, or show a code for
+ * it to scan. My Signet on another phone, a Heartwood, or any bunker.
+ */
+@Composable
+private fun OtherDeviceSigner(graph: AppGraph, name: String) {
+    var open by rememberSaveable { mutableStateOf(false) }
+    var link by rememberSaveable { mutableStateOf("") }
+    var code by remember { mutableStateOf<app.kinclude.core.NostrConnect?>(null) }
+    var busy by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
+    val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
+    if (!open) {
+        androidx.compose.material3.OutlinedButton({ open = true }, Modifier.fillMaxWidth().height(52.dp)) { Text("Use a signer on another device") }
+        return
+    }
+    Surface(Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.surfaceVariant) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Text("A signer on another device", fontWeight = FontWeight.SemiBold)
+            Text("My Signet on another phone, a Heartwood, or another bunker. Your key stays there; it is asked when Kinclude joins a room, invites someone or signs in to your family's relay, so keep it where it can reach the internet.",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            val c = code
+            if (c == null) {
+                OutlinedTextField(link, { link = it.trim(); error = null }, Modifier.fillMaxWidth(), label = { Text("Its link (bunker://…)") }, singleLine = true, enabled = !busy)
+                Button({
+                    error = null; busy = true
+                    scope.launch { runCatching { graph.setUpWithBunker(name, link) }.onFailure { error = it.message }; busy = false }
+                }, Modifier.fillMaxWidth(), enabled = !busy && name.isNotBlank() && link.isNotBlank()) { Text(if (busy) "Waiting for your signer…" else "Connect") }
+                androidx.compose.material3.TextButton({
+                    error = null
+                    val made = graph.nostrConnectCode()
+                    code = made; busy = true
+                    scope.launch {
+                        runCatching { graph.setUpWithNostrConnect(name, made) }.onFailure { error = it.message }
+                        busy = false; code = null
+                    }
+                }, enabled = !busy && name.isNotBlank()) { Text("Or show a code for it to scan") }
+            } else {
+                val uri = remember(c) { c.uri() }
+                val bitmap = remember(uri) { qr(uri).asImageBitmap() }
+                androidx.compose.foundation.Image(bitmap, "Code for your signer", Modifier.fillMaxWidth().aspectRatio(1f))
+                Text("Scan this with your signer, or copy it there. Waiting for it to answer…", style = MaterialTheme.typography.bodySmall)
+                androidx.compose.material3.OutlinedButton({ clipboard.setText(androidx.compose.ui.text.AnnotatedString(uri)) }, Modifier.fillMaxWidth()) { Text("Copy code") }
+            }
+            error?.let { Text("That did not work: $it", color = MaterialTheme.colorScheme.error) }
+        }
     }
 }
 

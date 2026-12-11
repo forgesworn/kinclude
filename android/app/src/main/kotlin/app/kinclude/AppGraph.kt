@@ -1,5 +1,7 @@
 package app.kinclude
 
+import dev.forgesworn.kithmoot.crypto.hexToBytes
+import dev.forgesworn.kithmoot.crypto.toHex
 import android.content.Context
 import app.kinclude.core.Household
 import app.kinclude.core.KincludeRoom
@@ -143,14 +145,30 @@ class AppGraph(private val context: Context) {
     var signedBy: String? = null
         private set
 
+    /** A signer on another device, reached over its own relays. */
+    private fun bunkerSigner(saved: IdentityStore.Saved): app.kinclude.core.Nip46Signer {
+        val p = RelayPool(saved.bunkerRelays).also { otherPools += it }
+        val session = app.kinclude.core.Nip46Session(saved.bunkerClientKey!!.hexToBytes(), p, onAuthUrl = ::openApproval)
+        return app.kinclude.core.Nip46Signer(session, saved.bunkerSigner!!, saved.pubkey!!, saved.bunkerRelays)
+    }
+
+    /** A signer on another device asked for approval on a web page: open it. Only https pages. */
+    private fun openApproval(url: String) {
+        if (!url.startsWith("https://")) return
+        runCatching {
+            context.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url))
+                .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
+        }
+    }
+
     private suspend fun open(saved: IdentityStore.Saved) {
-        val signer = identities.signer(saved, context) { signerBridge }
+        val signer = identities.signer(saved, context, { signerBridge }, ::bunkerSigner)
         // A family's own relay asks each phone to sign in as its person (NIP-42); public relays never ask.
         val auth: suspend (String, String) -> dev.forgesworn.kithmoot.protocol.NostrEvent = { relay, challenge ->
             signer.signEvent(22242, System.currentTimeMillis() / 1000, listOf(listOf("relay", relay), listOf("challenge", challenge)), "")
         }
         val p = RelayPool(relays, auth = auth).also { pool = it }
-        signedBy = saved.signerPackage ?: "key"
+        signedBy = saved.signerPackage ?: if (saved.bunkerSigner != null) "bunker" else "key"
         // A KithMoot room keeps to the relays its link names, as the KithMoot app does, with this
         // phone's own as well. A link can name any relay: this phone signs in only to its own, so
         // a stranger's relay never learns who is asking.
@@ -192,6 +210,35 @@ class AppGraph(private val context: Context) {
     }
 
     /**
+     * Sign in with a signer on another device, from its `bunker://` link: My Signet on another
+     * phone, a Heartwood, or any NIP-46 bunker. The key stays there.
+     */
+    suspend fun setUpWithBunker(name: String, text: String) {
+        val link = app.kinclude.core.BunkerLink.parse(text)
+            ?: throw app.kinclude.core.Nip46Exception("That is not a signer link. It starts with bunker:// and names a relay.")
+        val clientKey = dev.forgesworn.kithmoot.crypto.Entropy.bytes(32)
+        val p = RelayPool(link.relays)
+        val session = app.kinclude.core.Nip46Session(clientKey, p, onAuthUrl = ::openApproval)
+        try {
+            val signer = app.kinclude.core.Nip46Signer.connect(link, session)
+            open(identities.createWithBunker(name, signer.pubkey, signer.signer, clientKey.toHex(), link.relays))
+        } finally { session.close(); p.close() }
+    }
+
+    /** A code for a signer on another device to scan or paste, answered on this phone's relays. */
+    fun nostrConnectCode(): app.kinclude.core.NostrConnect = app.kinclude.core.NostrConnect.create(relays)
+
+    /** Waits for a signer to answer [code], then signs in with it. */
+    suspend fun setUpWithNostrConnect(name: String, code: app.kinclude.core.NostrConnect) {
+        val p = RelayPool(code.relays)
+        val session = app.kinclude.core.Nip46Session(code.clientSecretKey, p, onAuthUrl = ::openApproval)
+        try {
+            val signer = app.kinclude.core.Nip46Signer.accept(code, session)
+            open(identities.createWithBunker(name, signer.pubkey, signer.signer, code.clientSecretKey.toHex(), code.relays))
+        } finally { session.close(); p.close() }
+    }
+
+    /**
      * This phone as a backup file, locked with [passphrase]: its identity, its
      * household as just saved, and its relays and call servers.
      */
@@ -202,7 +249,8 @@ class AppGraph(private val context: Context) {
         val data = store.load() ?: throw IllegalStateException("Nothing saved to back up.")
         val file = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
             app.kinclude.core.Backup.seal(app.kinclude.core.BackupContents(saved.child, saved.name, saved.secretKey, saved.signerPackage,
-                saved.pubkey, app.kinclude.core.HouseholdJson.write(data), relays, iceServers), passphrase)
+                saved.pubkey, app.kinclude.core.HouseholdJson.write(data), relays, iceServers,
+                saved.bunkerSigner, saved.bunkerClientKey, saved.bunkerRelays), passphrase)
         }
         return file
     }
@@ -222,7 +270,7 @@ class AppGraph(private val context: Context) {
     /** Sets this phone up from a backup file. Throws [app.kinclude.core.Backup.WrongPassphrase] or [app.kinclude.core.Backup.NotABackup]. */
     suspend fun restore(file: String, passphrase: CharArray) {
         val c = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) { app.kinclude.core.Backup.open(file, passphrase) }
-        val saved = IdentityStore.Saved(c.child, c.name, c.secretKey, c.signerPackage, c.pubkey)
+        val saved = IdentityStore.Saved(c.child, c.name, c.secretKey, c.signerPackage, c.pubkey, c.bunkerSigner, c.bunkerClientKey, c.bunkerRelays)
         kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
             store.save(app.kinclude.core.HouseholdJson.read(c.household)!!)
             identities.restore(saved)

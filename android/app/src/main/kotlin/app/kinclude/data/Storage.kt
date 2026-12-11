@@ -70,22 +70,31 @@ class FileHouseholdStore(context: Context) : HouseholdStore {
 }
 
 /**
- * Who this phone is. With My Signet the identity key is never here; until
- * that sign-in is wired, a phone can keep a key of its own ("trying it
- * out"), sealed as above. A child's key refuses NIP-44, as My Signet does
- * for a dependant.
+ * Who this phone is. With My Signet, on this phone or another device, the
+ * identity key is never here; a phone can instead keep a key of its own
+ * ("trying it out"), sealed as above. A child's key refuses NIP-44, as My
+ * Signet does for a dependant.
  */
 class IdentityStore(context: Context) {
     private val sealed = SealedFile(File(context.filesDir, "identity.sealed"))
 
-    /** A key kept here ([secretKey]), or a signer app holding it ([signerPackage] and [pubkey]). */
-    data class Saved(val child: Boolean, val name: String, val secretKey: String? = null, val signerPackage: String? = null, val pubkey: String? = null)
+    /**
+     * A key kept here ([secretKey]); a signer app holding it ([signerPackage] and [pubkey]); or a
+     * signer on another device ([bunkerSigner], this phone's [bunkerClientKey] for it, its
+     * [bunkerRelays], and [pubkey]).
+     */
+    data class Saved(
+        val child: Boolean, val name: String, val secretKey: String? = null, val signerPackage: String? = null, val pubkey: String? = null,
+        val bunkerSigner: String? = null, val bunkerClientKey: String? = null, val bunkerRelays: List<String> = emptyList(),
+    )
 
     fun load(): Saved? {
         val lines = sealed.read()?.split('\n') ?: return null
         return when {
             lines.size == 3 -> Saved(lines[0] == "child", lines[1], secretKey = lines[2])
             lines.size == 5 && lines[2] == "nip55" -> Saved(lines[0] == "child", lines[1], signerPackage = lines[3], pubkey = lines[4])
+            lines.size == 7 && lines[2] == "nip46" -> Saved(lines[0] == "child", lines[1], pubkey = lines[3], bunkerSigner = lines[4],
+                bunkerClientKey = lines[5], bunkerRelays = lines[6].split(' ').filter { it.isNotEmpty() })
             else -> null
         }
     }
@@ -104,15 +113,27 @@ class IdentityStore(context: Context) {
         return saved
     }
 
+    fun createWithBunker(name: String, pubkey: String, signer: String, clientKey: String, relays: List<String>): Saved {
+        val saved = Saved(false, clean(name), pubkey = pubkey, bunkerSigner = signer, bunkerClientKey = clientKey, bunkerRelays = relays)
+        restore(saved)
+        return saved
+    }
+
     /** Puts an identity from a backup in place. */
     fun restore(saved: Saved) {
-        val lines = if (saved.secretKey != null) listOf(if (saved.child) "child" else "adult", clean(saved.name), saved.secretKey)
-            else listOf("adult", clean(saved.name), "nip55", saved.signerPackage!!, saved.pubkey!!)
+        val lines = when {
+            saved.secretKey != null -> listOf(if (saved.child) "child" else "adult", clean(saved.name), saved.secretKey)
+            saved.bunkerSigner != null -> listOf("adult", clean(saved.name), "nip46", saved.pubkey!!, saved.bunkerSigner,
+                saved.bunkerClientKey!!, saved.bunkerRelays.joinToString(" "))
+            else -> listOf("adult", clean(saved.name), "nip55", saved.signerPackage!!, saved.pubkey!!)
+        }
         sealed.write(lines.joinToString("\n"))
     }
 
-    fun signer(saved: Saved, context: Context, bridge: () -> SignerBridge?): KincludeSigner = when {
+    /** [bunker] builds the signer for an identity held on another device. */
+    fun signer(saved: Saved, context: Context, bridge: () -> SignerBridge?, bunker: (Saved) -> KincludeSigner): KincludeSigner = when {
         saved.secretKey != null -> LocalSigner(saved.secretKey.hexToBytes(), dependant = saved.child)
+        saved.bunkerSigner != null -> bunker(saved)
         else -> Nip55Signer(saved.pubkey!!, saved.signerPackage!!, context, bridge)
     }
 

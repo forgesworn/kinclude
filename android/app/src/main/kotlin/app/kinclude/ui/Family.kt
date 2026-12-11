@@ -234,7 +234,7 @@ private fun PairDialog(graph: AppGraph, h: Household, close: () -> Unit) {
     )
 }
 
-private fun qr(text: String): Bitmap {
+internal fun qr(text: String): Bitmap {
     val matrix = QRCodeWriter().encode(text, BarcodeFormat.QR_CODE, 512, 512)
     val bmp = Bitmap.createBitmap(matrix.width, matrix.height, Bitmap.Config.RGB_565)
     for (x in 0 until matrix.width) for (y in 0 until matrix.height) bmp.setPixel(x, y, if (matrix[x, y]) android.graphics.Color.BLACK else android.graphics.Color.WHITE)

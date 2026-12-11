@@ -88,8 +88,18 @@ in the same plain words as the site, and nowhere else.
 
 ### Sign-in
 
-- **My Signet** on the same phone, over NIP-55, or over NIP-46. The
-  identity key is never on the phone.
+- **My Signet** on the same phone, over NIP-55. The identity key is never
+  on the phone. (The manifest asks to see `nostrsigner:` apps; without
+  that, Android 11 and later hide them and the button never shows.)
+- **A signer on another device**, over NIP-46: My Signet on another phone,
+  a Heartwood, or any bunker. Paste its `bunker://` link, or show a
+  `nostrconnect://` code for it to scan; the code is answered on this
+  phone's relays. Only the phone's client key for the signer is kept, in
+  the sealed identity file and in a backup. The person's own key is asked
+  for rarely (a room credential, which lasts a year; sending or opening an
+  invitation; a family relay's sign-in), so the signer must be reachable
+  then, not all the time. A signer that answers `auth_url` has its page
+  opened, https only.
 - **A child's phone** signs with the child's dependant identity, through
   the guardian's My Signet.
 
@@ -116,7 +126,8 @@ Kinclude's screens are its own.
   - voice and video calls over WebRTC;
   - the background service, message, call and emergency notifications,
     and ringing on the lock screen (a full-screen CallStyle notification);
-  - sign-in with My Signet or another NIP-55 signer app.
+  - sign-in with My Signet or another NIP-55 signer app, or with a signer
+    on another device (NIP-46).
 - **Tested on an Android 14 emulator in CI** (`app/src/androidTest`),
   against the offline relay:
   - setting up, making a room and sending a message;

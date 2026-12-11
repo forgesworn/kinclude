@@ -18,6 +18,15 @@
     <uses-feature android:name="android.hardware.camera" android:required="false" />
     <uses-feature android:name="android.hardware.microphone" android:required="false" />
 
+    <!-- Android 11 and later show an app only the apps it asks to see: without this,
+         Kinclude never finds My Signet or another NIP-55 signer on the phone. -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="nostrsigner" />
+        </intent>
+    </queries>
+
     <application
         android:name=".KincludeApplication"
         android:allowBackup="false"

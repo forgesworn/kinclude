@@ -26,6 +26,12 @@ class BackupTest {
         assertEquals(signed, Backup.open(Backup.seal(signed, "pass phrase".toCharArray(), fast), "pass phrase".toCharArray()))
     }
 
+    @Test fun aSignerOnAnotherDeviceRoundTrips() {
+        val signed = mine.copy(secretKey = null, pubkey = "b".repeat(64), bunkerSigner = "c".repeat(64),
+            bunkerClientKey = "e".repeat(64), bunkerRelays = listOf("wss://bunker.example"))
+        assertEquals(signed, Backup.open(Backup.seal(signed, "pass phrase".toCharArray(), fast), "pass phrase".toCharArray()))
+    }
+
     @Test fun theFileGivesNothingAway() {
         val file = Backup.seal(mine, "pass phrase".toCharArray(), fast)
         assertFalse(file.contains("a".repeat(16)))

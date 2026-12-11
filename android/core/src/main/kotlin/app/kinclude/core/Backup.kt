@@ -32,6 +32,10 @@ data class BackupContents(
     val household: String,
     val relays: List<String> = emptyList(),
     val callServers: List<String> = emptyList(),
+    /** A signer on another device (NIP-46): its key, this phone's client key for it, and its relays. */
+    val bunkerSigner: String? = null,
+    val bunkerClientKey: String? = null,
+    val bunkerRelays: List<String> = emptyList(),
 )
 
 /**
@@ -94,6 +98,9 @@ object Backup {
         put("household", c.household)
         put("relays", JsonArray(c.relays.map(::JsonPrimitive)))
         put("callServers", JsonArray(c.callServers.map(::JsonPrimitive)))
+        c.bunkerSigner?.let { put("bunkerSigner", it) }
+        c.bunkerClientKey?.let { put("bunkerClientKey", it) }
+        if (c.bunkerRelays.isNotEmpty()) put("bunkerRelays", JsonArray(c.bunkerRelays.map(::JsonPrimitive)))
     }.toString()
 
     private fun read(text: String): BackupContents? = runCatching {
@@ -101,8 +108,13 @@ object Backup {
         fun s(k: String) = o[k]?.jsonPrimitive?.contentOrNull
         fun list(k: String) = o[k]?.jsonArray?.map { it.jsonPrimitive.content } ?: emptyList()
         val c = BackupContents(s("child") == "true", s("name")!!, s("secretKey"), s("signerPackage"), s("pubkey"), s("household")!!,
-            list("relays"), list("callServers"))
-        require((c.secretKey != null) != (c.signerPackage != null && c.pubkey != null)) { "exactly one kind of identity" }
+            list("relays"), list("callServers"), s("bunkerSigner"), s("bunkerClientKey"), list("bunkerRelays"))
+        val kinds = listOf(
+            c.secretKey != null,
+            c.signerPackage != null && c.pubkey != null,
+            c.bunkerSigner != null && c.bunkerClientKey != null && c.pubkey != null && c.bunkerRelays.isNotEmpty(),
+        )
+        require(kinds.count { it } == 1) { "exactly one kind of identity" }
         require(HouseholdJson.read(c.household) != null) { "household reads" }
         c
     }.getOrNull()
