@@ -134,6 +134,9 @@ class Nip55Signer(
                 `package` = packageName
                 putExtra("type", "get_public_key")
                 putExtra("permissions", permissions(child))
+                // Someone tapped a sign-in button to say who they are: My Signet shows its
+                // persona chooser even if Kinclude was allowed before. Other signers ignore it.
+                putExtra("app.mysignet.CHOOSE_PERSONA", true)
             }
             val answer = bridge.request(intent) ?: throw SignerException("Sign-in was cancelled.")
             if (answer.getBooleanExtra("rejected", false)) throw SignerException("The signer app declined.")

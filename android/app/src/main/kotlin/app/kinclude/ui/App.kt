@@ -138,8 +138,9 @@ private fun Setup(graph: AppGraph) {
 }
 
 /**
- * Sign in with a signer on another device (NIP-46): paste its bunker link, or show a code for
- * it to scan. My Signet on another phone, a Heartwood, or any bunker.
+ * Sign in with a signer on another device (NIP-46): paste or scan its bunker link, or show a
+ * code for it to scan. My Signet on another phone, a Heartwood, or any bunker. Showing a code
+ * can be stepped back from, to paste or scan instead.
  */
 @Composable
 private fun OtherDeviceSigner(graph: AppGraph, name: String, child: Boolean) {
@@ -147,9 +148,15 @@ private fun OtherDeviceSigner(graph: AppGraph, name: String, child: Boolean) {
     var link by rememberSaveable { mutableStateOf("") }
     var code by remember { mutableStateOf<app.kinclude.core.NostrConnect?>(null) }
     var busy by remember { mutableStateOf(false) }
+    var scanning by remember { mutableStateOf(false) }
+    var waiting by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
     val scope = androidx.compose.runtime.rememberCoroutineScope()
     val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
+    fun connect() {
+        error = null; busy = true
+        scope.launch { runCatching { graph.setUpWithBunker(child, name, link) }.onFailure { error = it.message }; busy = false }
+    }
     if (!open) {
         androidx.compose.material3.OutlinedButton({ open = true }, Modifier.fillMaxWidth().height(52.dp)) { Text("Use a signer on another device") }
         return
@@ -162,17 +169,26 @@ private fun OtherDeviceSigner(graph: AppGraph, name: String, child: Boolean) {
             val c = code
             if (c == null) {
                 OutlinedTextField(link, { link = it.trim(); error = null }, Modifier.fillMaxWidth(), label = { Text("Its link (bunker://…)") }, singleLine = true, enabled = !busy)
-                Button({
-                    error = null; busy = true
-                    scope.launch { runCatching { graph.setUpWithBunker(child, name, link) }.onFailure { error = it.message }; busy = false }
-                }, Modifier.fillMaxWidth(), enabled = !busy && name.isNotBlank() && link.isNotBlank()) { Text(if (busy) "Waiting for your signer…" else "Connect") }
+                if (scanning) {
+                    QrScanner({ scanned ->
+                        scanning = false
+                        link = scanned.trim()
+                        if (link.startsWith("bunker://") && name.isNotBlank()) connect()
+                        else if (!link.startsWith("bunker://")) error = "That code is not a signer link. Its link starts with bunker://."
+                    })
+                    androidx.compose.material3.OutlinedButton({ scanning = false }, Modifier.fillMaxWidth()) { Text("Stop scanning") }
+                } else {
+                    androidx.compose.material3.OutlinedButton({ error = null; scanning = true }, Modifier.fillMaxWidth(), enabled = !busy) { Text("Scan its code") }
+                }
+                Button({ connect() }, Modifier.fillMaxWidth(), enabled = !busy && name.isNotBlank() && link.isNotBlank()) { Text(if (busy) "Waiting for your signer…" else "Connect") }
                 androidx.compose.material3.TextButton({
-                    error = null
+                    error = null; scanning = false
                     val made = graph.nostrConnectCode()
                     code = made; busy = true
-                    scope.launch {
-                        runCatching { graph.setUpWithNostrConnect(child, name, made) }.onFailure { error = it.message }
-                        busy = false; code = null
+                    waiting = scope.launch {
+                        try {
+                            runCatching { graph.setUpWithNostrConnect(child, name, made) }.onFailure { if (it !is kotlinx.coroutines.CancellationException) error = it.message }
+                        } finally { busy = false; code = null; waiting = null }
                     }
                 }, enabled = !busy && name.isNotBlank()) { Text("Or show a code for it to scan") }
             } else {
@@ -181,6 +197,7 @@ private fun OtherDeviceSigner(graph: AppGraph, name: String, child: Boolean) {
                 androidx.compose.foundation.Image(bitmap, "Code for your signer", Modifier.fillMaxWidth().aspectRatio(1f))
                 Text("Scan this with your signer, or copy it there. Waiting for it to answer…", style = MaterialTheme.typography.bodySmall)
                 androidx.compose.material3.OutlinedButton({ clipboard.setText(androidx.compose.ui.text.AnnotatedString(uri)) }, Modifier.fillMaxWidth()) { Text("Copy code") }
+                androidx.compose.material3.TextButton({ waiting?.cancel() }, Modifier.fillMaxWidth()) { Text("Back: paste or scan its link instead") }
             }
             error?.let { Text("That did not work: $it", color = MaterialTheme.colorScheme.error) }
         }
