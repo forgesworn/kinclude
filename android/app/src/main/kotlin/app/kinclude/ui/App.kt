@@ -114,7 +114,7 @@ private fun Setup(graph: AppGraph) {
                 },
                 Modifier.fillMaxWidth().height(52.dp), enabled = name.isNotBlank(),
             ) { Text("Sign in with ${s.label}") }
-            Text(if (child) "The child's key stays with ${signers.first().label} (on a child's phone, My Signet asks the family Heartwood). Kinclude asks only for signatures, and ${signers.first().label} may put some to a parent."
+            Text(if (child) "The child's key stays with ${signers.first().label}. Kinclude asks only for signatures, and ${signers.first().label} may put some to a parent."
                 else "Your key stays in ${signers.first().label}. Kinclude asks it each time it needs to sign or open something.",
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
