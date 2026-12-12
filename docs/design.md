@@ -171,12 +171,13 @@ its own, sealed on the phone.
 | Key | Where | Signs |
 |---|---|---|
 | Guardian identity | My Signet | Guardian links, invitation approvals, tier statements, emergency notices, device credentials for the guardian's own phones |
-| Child identity | My Signet on a guardian's phone (shape a) | The child's half of approvals and tier statements, device credentials for the child's phone |
+| Child identity | The family Heartwood, through My Signet on the child's phone (§5.1) | The child's half of approvals and tier statements, device credentials for the child's phone |
 | Per-room device key | The phone, per KithMoot | All room traffic: chat, files, call signalling, guardian read receipts |
 | Room epoch keys | Every member device in the key set | Encrypts everything in the room |
 
-Nothing in Kinclude needs remote `nip44_*` from a dependant, which My Signet
-refuses below full autonomy.
+Nothing in Kinclude needs remote `nip44_*` from a dependant. My Signet
+would put each such request through the child's gate, which below full
+autonomy means asking the guardian.
 
 ## 6. No way in from outside
 
@@ -439,10 +440,10 @@ recorded separately.
 
 ## 11. Open questions, as decided for v1
 
-1. **Child key shape** (§5.1): guardian-bunker signing (shape a). A child's
-   phone signs with the child's dependant identity through My Signet and
-   never needs NIP-44; the app's test key for a child refuses NIP-44 the
-   same way, so nothing can come to depend on it. Per-app dependant
+1. **Child key shape** (§5.1): the child's key on the family Heartwood,
+   signed for by My Signet on the child's phone. A child's phone never
+   needs NIP-44; Kinclude refuses it for a child whatever signs, a key
+   kept on the phone included, so nothing can come to depend on it. Per-app dependant
    issuance can replace it without a wire change.
 2. **Emergency escrow strength** (§7.3): single-party escrow. The notice is
    published and acknowledged before the guardian's identity is asked to
