@@ -170,7 +170,7 @@ private fun OtherDeviceSigner(graph: AppGraph, name: String, child: Boolean) {
             if (c == null) {
                 OutlinedTextField(link, { link = it.trim(); error = null }, Modifier.fillMaxWidth(), label = { Text("Its link (bunker://…)") }, singleLine = true, enabled = !busy)
                 if (scanning) {
-                    QrScanner({ scanned ->
+                    QrScanner({ true }, { scanned ->
                         scanning = false
                         link = scanned.trim()
                         if (link.startsWith("bunker://") && name.isNotBlank()) connect()

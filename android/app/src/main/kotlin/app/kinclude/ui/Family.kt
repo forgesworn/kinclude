@@ -59,8 +59,6 @@ import app.kinclude.core.Household
 import app.kinclude.core.Npub
 import app.kinclude.core.PairingOffer
 import app.kinclude.core.Tier
-import com.google.zxing.BarcodeFormat
-import com.google.zxing.qrcode.QRCodeWriter
 import kotlinx.coroutines.launch
 
 @Composable
@@ -144,7 +142,7 @@ private fun ChildFamily(graph: AppGraph, h: Household, data: app.kinclude.core.H
         Text("Pair with a parent or carer", fontWeight = FontWeight.SemiBold)
         Text("On their phone, they choose Pair with a child's phone. Point this phone's camera at the code, or paste it.", style = MaterialTheme.typography.bodySmall)
         var scanning by remember { mutableStateOf(false) }
-        if (scanning) QrScanner({ scanned -> scanning = false; code = scanned })
+        if (scanning) QrScanner({ it.startsWith("kinclude-pair:") }, { scanned -> scanning = false; code = scanned })
         else OutlinedButton({ scanning = true }) { Text("Scan the code") }
         OutlinedTextField(code, { code = it }, Modifier.fillMaxWidth(), label = { Text("kinclude-pair:…") }, minLines = 2)
         error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
@@ -232,13 +230,6 @@ private fun PairDialog(graph: AppGraph, h: Household, close: () -> Unit) {
         },
         dismissButton = { TextButton(cancel) { Text("Cancel") } },
     )
-}
-
-internal fun qr(text: String): Bitmap {
-    val matrix = QRCodeWriter().encode(text, BarcodeFormat.QR_CODE, 512, 512)
-    val bmp = Bitmap.createBitmap(matrix.width, matrix.height, Bitmap.Config.RGB_565)
-    for (x in 0 until matrix.width) for (y in 0 until matrix.height) bmp.setPixel(x, y, if (matrix[x, y]) android.graphics.Color.BLACK else android.graphics.Color.WHITE)
-    return bmp
 }
 
 @Composable
