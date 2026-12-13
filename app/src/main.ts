@@ -2,7 +2,7 @@ import { h, render } from 'preact'
 import { useEffect, useRef, useState } from 'preact/hooks'
 import htm from 'htm'
 import { nip19 } from 'nostr-tools'
-import QRCode from 'qrcode'
+import { encode, toSvg } from '@forgesworn/qr'
 import {
   Household,
   poolTransport,
@@ -308,7 +308,7 @@ function Family() {
   const [code, setCode] = useState('')
   const offer = () => attempt(async () => {
     const o = hh.offerPairing({ tier, ...(childName.trim() ? { childName: childName.trim() } : {}) })
-    const qr = await QRCode.toDataURL(o.code, { margin: 1, scale: 6 })
+    const qr = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(toSvg(encode(o.code), { margin: 1 }))
     setPairing({ code: o.code, qr, cancel: o.cancel })
     const child = await o.paired
     setPairing(undefined)
