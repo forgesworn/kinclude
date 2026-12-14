@@ -4,6 +4,9 @@
 from `main` at `07e889d` (Kinclude 0.2.5). Nothing here is on `main`, pushed,
 or released. Android only: the web app has no call-server client.
 
+Commits: `002ff8d` (the fixes), `a30f411` (a note), then the rework to
+follow KithMoot. This note describes the branch as it now stands.
+
 A review of the call-server pairing on `main` (the Spry pairing committed
 there from 11 December 2026) found four faults and some smaller ones. Each
 was checked against `main` and against the real node's code
@@ -14,42 +17,94 @@ that work can be lifted out one at a time.
 
 Paths are under `android/`.
 
+## Following KithMoot
+
+KithMoot's maintainer asked (14 December 2026) that these fixes behave as KithMoot already
+does, since he means this code to move into a shared library. The first
+commit on this branch (`002ff8d`) did not; the second reworked it. Where
+each part stands, against kithmoot-android `main` at `83733c1d` (read, not
+run; paths under `app/src/main/kotlin/dev/forgesworn/kithmoot/`):
+
+| Part | KithMoot | This branch |
+|---|---|---|
+| Per-host check | `media/SpryRoomAccess.kt:193` `mayUse(host)`, rule `media/SpryMemberRelay.kt:58` `memberRelayAllowed` | Same shape: `RoomSpry(mayUse = …)`; the rule is copied unchanged as `memberRelayAllowed` in `Spry.kt` |
+| Who "host" is | The member who runs the server: the one unmarked publisher of the offer (`spryOfferHost`, `SpryMemberRelay.kt:34`); a marked copy names nobody | Same: `spryOfferHost` in `Spry.kt` |
+| Where a choice is kept | On the device, once per host member, for every room (`SpryConsentStore`) | Same: `spry.consent`, entries `<me>:<host>` |
+| Stop sharing | Off on the phone first, then the node; `false` if not confirmed; 403 counts as removed (`SpryRoomAccess.kt:444-466`) | Same: `RoomSpry.stopSharing` |
+| Unpair, node unreachable | Pairing kept, "could not be unpaired" (`ui/RoomViewModel.kt:2523-2540`) | Same: `AppGraph.unpairCallServer` |
+
+**Where this branch differs from KithMoot, on purpose:**
+
+- **A 403 on unpair counts as unpaired.** The node answers 403 when it no
+  longer holds the pairing. KithMoot treats that as a failure.
+- **A withdrawn token that comes back as the phone's own is un-withdrawn**
+  (`RoomSpry.maintainLocked`).
+- **"Stop using".** A person can say no to a host they were using, and take
+  it back (`spry.declined`). KithMoot keeps consents and has no way to
+  withdraw one.
+- **A child's phone** does not use KithMoot's rule at all; see below.
+
 ## 1. A shared call server was taken from anyone in the room
 
 **Was:** any admitted member's descriptor was taken as the room's shared
 server; the last offer replaced the one before; nobody was asked. Every
 call then asked that member's node for a login, so its owner saw the
-phone's internet address, "Always relay calls" or not. A child's phone did
-the same.
+phone's internet address. A child's phone did the same.
 
-**Now:**
+**Now, on an adult's phone, KithMoot's rule:**
 
-- `core/.../Spry.kt`, `RoomSpry`: offers are kept per member
-  (`offers`), and one is used only if `accepts(host, from)` says the
-  phone's person agreed. An offer not agreed to is never contacted.
-  `shared()` keeps the offer already in use while it stands, so a second
-  member's offer cannot displace it. A removed member's offer is dropped.
-  `offered()` lists what is on offer, for the screen.
-- `core/.../Call.kt`, `onDescriptor`: passes on who made the offer.
-- `app/.../AppGraph.kt`: `usesSharedCallServer`, `setUseSharedCallServer`.
-  The answer is kept on the phone, per room and per host (`spry.use.<room>`).
-- `app/.../ui/Chat.kt`, `SharedCallServers`: in the room's people list,
-  "*Name* shares a call server here", with a switch and a plain statement
-  that whoever runs it can see this phone's internet address.
+- With "Always relay calls" **off**, a member's server is used without
+  asking: the phone's address is in the call's candidates anyway. **This is
+  the reviewer's claim 3 still standing for that case**, by the KithMoot maintainer's
+  request to match KithMoot; see the questions below.
+- With it **on**, a member's server is used only after a one-time choice
+  naming that member, kept on the phone for every room.
+- A server the room cannot attribute to one member (only a marked copy has
+  arrived, or two members publish it unmarked) is not used with it on.
+- An offer the phone may not use is never contacted. A second offer does
+  not displace the one in use. A removed member's offer goes with them.
 
-**A child's phone: an open choice, marked as one.**
-`ChildSharedServerRule` (in `Spry.kt`) has three rules; the one built in is
-`AppGraph.CHILD_SHARED_CALL_SERVER = GUARDIAN_ONLY`: a child's phone uses
-only a server one of its own guardians shares, without asking, and nobody
-else's. The others are `NEVER` and `ASK_CHILD`. Which is right is for the
-owner and KithMoot's maintainer to decide; changing it is that one constant.
+Code: `core/.../Spry.kt` (`RoomSpry.onSharedOffer`, `live`, `shared`,
+`offered`, `spryOfferHost`, `memberRelayAllowed`); `core/.../Call.kt`
+(`onDescriptor` passes on who published); `app/.../AppGraph.kt`
+(`mayUseCallServer`, `setUseCallServer`); `app/.../ui/Chat.kt`
+(`SharedCallServers`, in the room's people list).
 
-**Tested** (fake node): `SpryTest.theMakerSharesAndAMemberWhoNeverPaired…`
-(not used, and the node not asked, until agreed),
-`anotherMembersOfferDoesNotDisplaceTheOneInUse` (second offer listed, its
-node never contacted; a removed member's offer goes).
-**Not tested:** the screen; the child rule in the app (it is a few lines in
-`AppGraph`, with no unit test); two phones for real.
+**A child's phone: the KithMoot maintainer's view of 14 December 2026; the owner has not yet
+said they agree.** His rule: a guardian's own server without asking; any
+other member's only after a guardian approves that host, sent privately to
+the child's phone; the child can always stop using or sharing, but cannot
+pair a node or start sharing; at *Nearly grown* the child decides like an
+adult, with guardians told.
+
+Built now (`AppGraph.mayUseCallServer`, and the screens):
+
+- a server one of the child's own guardians runs is used without asking,
+  whatever "Always relay calls" says;
+- any other host is refused. **There is no way yet for a guardian to
+  approve one**, so a child's phone simply cannot use a non-guardian's
+  server;
+- the child can stop using a guardian's server, and take that back;
+- a child's phone shows no pairing box; one already paired can only unpair.
+  It does not share in rooms it made, and the share switch shows only when
+  sharing is already on, to turn it off.
+
+Not built, waiting on the owner and KithMoot's maintainer agreeing the rule: the
+guardian's approval and *Nearly grown*. The private path exists: a
+guardian's phone already sends a child's phone gift wraps addressed to the
+child phone's own inbox key (`Household.onWrap`, `FORWARD_RUMOR_KIND`), and
+the child's signer is never asked for NIP-44. It would take a new message
+of that kind carrying the guardian's whole list of approved hosts, a list
+per guardian on the child's phone, a guardian's screen, and a second
+message the other way so a guardian learns what is on offer.
+
+**Tested** (fake node): `theMakerSharesAndAMemberWhoNeverPaired…`,
+`anotherMembersOfferDoesNotDisplaceTheOneInUse`,
+`aMarkedCopyNamesNobodyAndTwoUnmarkedPublishersNameNobody`,
+`theHostCheckIsKithMootsRule`.
+**Not tested:** `AppGraph.mayUseCallServer` itself (the adult, child and
+"stop using" cases are a few lines with no unit test); the screens; two
+phones for real.
 
 ## 2. Withdrawing could report success when it had failed
 
@@ -63,17 +118,17 @@ told the node. Pairings left behind count against the node's limit of 16.
 
 **Now:**
 
-- `RoomSpry.stopSharing` throws, and changes nothing, when the node does
-  not confirm. `AppGraph.setShareCallServer` leaves the switch on; the
-  screen (`ShareCallServer` in `ui/Chat.kt`) says the server is still shared.
+- `RoomSpry.stopSharing`, in KithMoot's order: sharing is off on the phone
+  at once, then the node is asked. It returns false when the node did not
+  confirm, and the screen (`ShareCallServer` in `ui/Chat.kt`) says the
+  others may still be able to call through it until their access runs out.
 - `RoomSpry.maintainLocked`: a grant that comes back with a token withdrawn
   earlier is this phone's own again, so it cannot lock itself out.
-- `SpryClient.unpair` throws unless the node confirmed; a 403 means the node
-  no longer holds the pairing, which counts as done.
-  `AppGraph.unpairCallServer` keeps the key and stays paired on failure.
-  The settings screen (`CallServerPairing` in `ui/Family.kt`) says so, and
-  then offers "Remove from this phone only", stating that the node keeps
-  the pairing against its 16 until its owner removes it there.
+- `SpryClient.unpair` throws unless the node confirmed; a 403 counts as
+  done. `AppGraph.unpairCallServer` keeps the key and stays paired on
+  failure, and the settings screen says so. **There is no way to drop a
+  pairing whose node is gone for good**, as in KithMoot; the first commit's
+  "remove from this phone only" was taken out.
 - `AppGraph.forget` tells the node before the key is gone. It does not wait
   for the answer (15 second limit), so a node that cannot be reached still
   keeps the pairing; that is logged, not shown.
@@ -81,7 +136,8 @@ told the node. Pairings left behind count against the node's limit of 16.
   answer yet:** leaving a room still does not say when the grant was left
   behind. It expires on its own.
 
-**Tested** (fake node): `turningSharingOffIsNotDoneUntilTheNodeConfirms`,
+**Tested** (fake node): `turningSharingOffIsNotDoneUntilTheNodeConfirms`
+(off at once, not confirmed, not locked out, then confirmed),
 `aPairingTheNodeDroppedIsSaidAndUnpairingWaitsForTheNode`,
 `theNodesSixteenPairingsAreItsLimit`.
 **Not tested:** the screens; `forget`; whether the real node gives the same
@@ -150,26 +206,43 @@ written from the node's source".
   `CallTest.anOpenRoomConnectsSilently…` each failed once in CI and pass
   here. Not looked at.
 
-## How often a phone asks the node (unchanged by this branch)
+## Questions for KithMoot's maintainer
 
-Read from the code, not measured.
+Found while matching KithMoot. All read from the code, none run. KithMoot
+paths are under `app/src/main/kotlin/dev/forgesworn/kithmoot/` at
+kithmoot-android `main` `83733c1d`; the node is
+`spry-turn/crates/spry-access/src/lib.rs`.
 
-- **No timer outside a call.** A room left open asks the node for nothing
-  on a clock. `RoomSpry.maintain` runs when the room's call is first set
-  up, when the room's roster of devices changes (`Call.kt`, `onRoster`),
-  and when the person pairs or changes sharing. It asks for a grant only
-  when the one held has under six minutes left (`SPRY_REGRANT_SECONDS`;
-  a grant lasts about 30 days), and writes device keys only when there is
-  a key to add, remove or seal.
-- **During a call only**, each device on it checks every 30 seconds
-  (`heartbeatMs`) and fetches a new login when the one held has under 90
-  seconds left (`SPRY_RENEW_SECONDS`). A login lasts five minutes, so that
-  is one credentials request about every three and a half minutes, per
-  device, per call server it uses (its own, and a shared one it agreed to).
-- Joining a call asks once (`prepare`): the grant if due, then a login.
+1. **A pairing whose node is gone for good.** KithMoot has no way to drop
+   one (`ui/RoomViewModel.kt:2523-2540`: any failure keeps it). What should
+   a phone do then?
+2. **403 on unpair.** KithMoot treats it as a failure
+   (`media/SpryClient.kt:325`, `revoke`, with the catch-all at
+   `ui/RoomViewModel.kt:2539`). The node answers 403 when it no longer
+   holds the pairing (`lib.rs:887-892`), so a phone whose pairing was
+   removed at the node can never unpair. Kinclude treats 403 as done. Which
+   should the shared code do?
+3. **Losing its own server after an unconfirmed withdrawal.** KithMoot marks
+   its token withdrawn even when the node kept the grant
+   (`media/SpryRoomAccess.kt:457`, before the request at `:461`). The node
+   renews a room's grant in place, and its token is derived from the
+   pairing and scope (`lib.rs:525`, `grant_token`; `lib.rs:950-955`), so the
+   next grant looks to be the same token, still marked withdrawn until the
+   app restarts. That is the reviewer's fault 2 in KithMoot. Kinclude
+   un-withdraws a token that comes back as its own.
+4. **No question with relay-only off.** With "Hide my IP address" off,
+   KithMoot uses any member's relay without asking
+   (`media/SpryMemberRelay.kt:58`), so that member's node sees the phone's
+   address on every login. That is the reviewer's claim 3 with relay-only
+   off. Kinclude matches KithMoot on an adult's phone, as asked. Should
+   either app always ask?
+5. **The child rule.** With two guardians, is one approval enough? And does
+   a child's phone report to its guardians each server offered to it? Both
+   "a guardian approves that host first" and "guardians told" need that.
 
-## What was run
+## How often a phone asks the node## What was run
 
-`./gradlew :core:test :net:test :app:compileDebugKotlin` with JDK 21: 77
+`./gradlew :core:test :net:test :app:compileDebugKotlin` with JDK 21: 79
+tests
 tests, 5 skipped (they need a live relay or a KithMoot build), none failed;
 the app compiles. No APK was built or installed, and no phone was used.

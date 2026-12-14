@@ -129,10 +129,10 @@ class SpryTest {
                      who: String = "aa".repeat(32)): Pair<RoomSpry, ByteArray> {
         val sk = Entropy.bytes(32)
         return RoomSpry(client, { pair }, roomId, sk, who, dev.forgesworn.kithmoot.crypto.Schnorr.publicKeyHex(sk), made, { chosen }, roster, { removed },
-            { published += it }, { node.clock }, accepts = { host, from -> (host to from) in agreed }, onDropped = { dropped++ }) to sk
+            { published += it }, { node.clock }, mayUse = { host -> host != null && host in agreed }, onDropped = { dropped++ }) to sk
     }
-    /** What the person on the phone under test has agreed to: (host, member sharing it). */
-    private val agreed = HashSet<Pair<String, String>>()
+    /** The app's answer to the per-host check: the members whose call server the phone under test may use. */
+    private val agreed = HashSet<String>()
     private var chosen = false
     private var removed = emptySet<String>()
     private var dropped = 0
@@ -174,7 +174,7 @@ class SpryTest {
         assertTrue(kid.prepare().isEmpty())
         assertEquals("and the node is never asked", 0, node.requests.count { it == "/v1/credentials" } - 1)
         assertEquals(listOf(SharedCallServer(mumPk, node.host, false)), kid.offered())
-        agreed += node.host to mumPk
+        agreed += mumPk
         assertTrue(kid.available())
         assertTrue(kid.prepare().isNotEmpty())
     }
@@ -191,7 +191,7 @@ class SpryTest {
         rows += SpryRosterRow("bb".repeat(32), "d2", kid.publicKey, false)
         mum.prepare()
         kid.onSharedOffer(published.single(), mumPk)
-        agreed += node.host to mumPk
+        agreed += mumPk
         assertTrue(kid.prepare().let { it.isNotEmpty() && it.all { s -> s.urls.contains(node.host) } })
 
         // Somebody else in the room offers their own node: it is listed, never contacted, and changes nothing.
@@ -204,8 +204,44 @@ class SpryTest {
 
         // A member removed from the room takes their offer with them.
         removed = setOf(mumPk)
-        assertTrue(kid.offered().none { it.from == mumPk })
+        assertTrue(kid.offered().none { it.host == mumPk })
         assertFalse(kid.available())
+    }
+
+    @Test fun aMarkedCopyNamesNobodyAndTwoUnmarkedPublishersNameNobody() = runBlocking {
+        val rows = ArrayList<SpryRosterRow>()
+        val roomId = "88".repeat(32)
+        val published = ArrayList<dev.forgesworn.kithmoot.protocol.SpryOffer>()
+        val (mum, _) = room(client.pair(SpryPairLink.parse(node.pairingLink(), node.clock)), roomId, made = true, { rows }, published)
+        val (kid, _) = room(null, roomId, made = false, { rows }, ArrayList(), who = "bb".repeat(32))
+        rows += SpryRosterRow(mumPk, "d1", mum.publicKey, false)
+        rows += SpryRosterRow("bb".repeat(32), "d2", kid.publicKey, false)
+        mum.prepare()
+        val offer = published.single()
+        agreed += mumPk; agreed += "cc".repeat(32)
+
+        // Only a copy has arrived, from somebody who does not run the server: the room cannot say whose it is.
+        kid.onSharedOffer(offer.copy(relayed = true), "cc".repeat(32))
+        assertEquals(listOf(SharedCallServer(null, node.host, false)), kid.offered())
+        assertFalse(kid.available())
+
+        // Its owner's own descriptor names them, the copy beside it or not.
+        kid.onSharedOffer(offer, mumPk)
+        assertEquals(listOf(SharedCallServer(mumPk, node.host, true)), kid.offered())
+
+        // An older client's unmarked copy makes two publishers: nobody is named.
+        kid.onSharedOffer(offer, "cc".repeat(32))
+        assertEquals(listOf(SharedCallServer(null, node.host, false)), kid.offered())
+    }
+
+    @Test fun theHostCheckIsKithMootsRule() {
+        val me = "aa".repeat(32); val them = "bb".repeat(32)
+        assertTrue("without relay-only the address shows anyway", memberRelayAllowed(false, me, them, emptySet()))
+        assertTrue(memberRelayAllowed(false, me, null, emptySet()))
+        assertFalse("with it, only after a choice naming them", memberRelayAllowed(true, me, them, emptySet()))
+        assertTrue(memberRelayAllowed(true, me, them, setOf(them)))
+        assertTrue("or when it is this person's own", memberRelayAllowed(true, me, me, emptySet()))
+        assertFalse("never one nobody can be named for", memberRelayAllowed(true, me, null, setOf(them)))
     }
 
     @Test fun turningSharingOffIsNotDoneUntilTheNodeConfirms() = runBlocking {
@@ -218,16 +254,22 @@ class SpryTest {
         dad.maintain()
         val shared = published.single()
 
+        // The node cannot be reached: sharing is off on the phone at once, and the answer says it was not confirmed.
         node.down = true
-        try { dad.stopSharing(); fail("a withdrawal the node never heard is not reported as done") } catch (_: SpryException) {}
+        chosen = false
+        assertFalse("a withdrawal the node never heard is not reported as done", dad.stopSharing())
         node.down = false
         assertEquals("the grant still stands at the node", shared.token, node.grants.values.single().token)
+        // The node renews a room's grant in place, with the same token: it is this phone's own again, not locked out.
         assertTrue("and this phone still has its own server", dad.prepare().isNotEmpty())
+        assertEquals("nothing more is published", 1, published.size)
 
-        dad.stopSharing(); chosen = false
+        // Sharing again, then off with the node there: confirmed, and a fresh grant carries its own calls.
+        chosen = true; dad.maintain()
+        chosen = false
+        assertTrue(dad.stopSharing())
         assertTrue(node.grants.isEmpty())
-        assertTrue("a fresh grant, never published, carries its own calls", dad.prepare().isNotEmpty())
-        assertTrue("only the grant since dropped was ever published", published.all { it.token == shared.token })
+        assertTrue(dad.prepare().isNotEmpty())
         assertTrue(node.grants.values.single().token != shared.token)
     }
 
@@ -263,7 +305,7 @@ class SpryTest {
         mum.prepare()
         val (stranger, _) = room(null, "22".repeat(32), made = false, { rows }, ArrayList(), who = "cc".repeat(32))
         stranger.onSharedOffer(published.single(), mumPk)
-        agreed += node.host to mumPk
+        agreed += mumPk
         assertTrue(stranger.prepare().isEmpty())
         assertEquals(SPRY_SHARED_UNAVAILABLE, stranger.problem)
     }

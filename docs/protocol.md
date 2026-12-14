@@ -369,18 +369,21 @@ and only from the host that granted them; the address must be public HTTPS.
 Leaving or unpairing removes the grant and the pairing.
 
 Whoever runs a call server sees the internet address of every phone that
-uses it: on each login, and as the relay. So a server another member shares
-is **used only once this phone's person has agreed**, for that room and
-that host; until then its offer is listed and the host is never contacted.
-A later offer from another member does not displace the one in use, and a
-removed member's offer goes with them. A child's phone is not asked: as
-built it uses only a server one of its own guardians shares. That rule is
-an open design choice (`ChildSharedServerRule`), not a settled one.
+uses it: on each login, and as the relay. A server another member shares is
+therefore used only while the phone may use **that member's** server, by
+KithMoot's rule: the member is the one unmarked publisher of the offer (a
+copy marked `relayed` names nobody); with "Always relay calls" off the
+address is in the call's candidates anyway, so yes; with it on, only after
+a one-time choice naming that member, kept on the phone. An offer the phone
+may not use is never contacted, and a later offer does not displace the one
+in use. A child's phone does not follow that rule: as built it uses only a
+server one of its own guardians runs. The child rule is not settled.
 
-Nothing about a call server is reported as done until the node confirms it:
-sharing stays on, and a phone stays paired with its key kept, when the node
-did not confirm the removal. A node that answers a grant request with 403
-no longer holds the pairing, and the phone says so.
+Stopping sharing takes effect on the phone at once; the node is then asked
+to drop the grant, and when it does not confirm the phone says the others
+may keep access until it runs out. A phone stays paired, key kept, when the
+node did not confirm its removal. A node that answers a grant request with
+403 no longer holds the pairing, and the phone says so.
 
 **Rules**, each a test in `test/call.test.ts` and `CallTest.kt`:
 

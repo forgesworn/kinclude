@@ -116,16 +116,14 @@ class AppGraph(private val context: Context) {
 
     /**
      * Unpair: the node forgets this phone, and every room's grant goes with it.
-     * The pairing's key is the only thing that can ask the node to do that, so it
-     * is kept until the node confirms: when it does not, this throws and the phone
-     * stays paired. [anyway] removes it from this phone regardless, for a node that
-     * is gone for good; the pairing then stands at the node, against its limit of
-     * 16, until its owner removes it there.
+     * As KithMoot does, the pairing is kept when the node cannot be reached: its
+     * key is the only thing that can ask the node to remove it, so this throws
+     * and the phone stays paired. One difference from KithMoot: a node that
+     * answers 403 no longer holds the pairing, and that counts as unpaired.
      */
-    suspend fun unpairCallServer(anyway: Boolean = false) {
+    suspend fun unpairCallServer() {
         val pair = spryPairing ?: return
-        val confirmed = runCatching { spry.unpair(pair) }
-        if (confirmed.isFailure && !anyway) throw confirmed.exceptionOrNull()!!
+        spry.unpair(pair)
         roomCalls.values.forEach { c -> runCatching { c.spry?.leave() } }
         kotlinx.coroutines.withContext(Dispatchers.IO) { spryFile.delete() }
         pairingCache = null; spryDropped = false
@@ -313,7 +311,7 @@ class AppGraph(private val context: Context) {
         store.delete()
         spryFile.delete(); pairingCache = null
         prefs.edit().remove("spry.dropped").apply()
-        prefs.all.keys.filter { it.startsWith("spry.share.") || it.startsWith("spry.use.") }.let { keys -> prefs.edit().apply { keys.forEach(::remove) }.apply() }
+        prefs.all.keys.filter { it.startsWith("spry.share.") }.let { keys -> prefs.edit().apply { keys.forEach(::remove) }.remove("spry.consent").remove("spry.declined").apply() }
         prefs.edit().remove("backup.at").remove("backup.rooms").apply()
         _household.value = null
         changed()
@@ -324,9 +322,9 @@ class AppGraph(private val context: Context) {
             RoomCall(room, calls, iceServers.map { WebRtcCalls.ice(it) }, onChange = { changed() }).also { c ->
                 c.relayOnly = { relayOnly }
                 val ctx = room.callContext()
-                c.spry = app.kinclude.core.RoomSpry(spry, { spryPairing }, room.roomId, ctx.deviceSk, ctx.me, ctx.device, room.madeHere,
+                c.spry = app.kinclude.core.RoomSpry(spry, { spryPairing }, room.roomId, ctx.deviceSk, ctx.me, ctx.device, room.madeHere && !isChild,
                     { sharesCallServer(room.roomId) }, { c.spryRoster() }, { room.removedPeople() }, { c.publishOffer(it) },
-                    accepts = { host, from -> usesSharedCallServer(room.roomId, host, from) },
+                    mayUse = ::mayUseCallServer,
                     onDropped = { if (!spryDropped) { spryDropped = true; changed() } })
                 c.watch()
             }
@@ -340,41 +338,64 @@ class AppGraph(private val context: Context) {
     /** "Share my call server here", for a room this phone did not make. Kept on this phone only. */
     fun sharesCallServer(roomId: String): Boolean = prefs.getBoolean("spry.share.$roomId", false)
 
+    private val isChild: Boolean get() = _household.value?.data?.child == true
+
     /**
-     * Turn sharing on or off. Turning it off is done only once the node has confirmed
-     * it dropped the room's access: until then the others can still call through it,
-     * so the switch stays on and this throws for the screen to say so.
+     * Turn sharing on or off, in KithMoot's order: off takes effect on this phone
+     * at once, then the node is asked to drop the room's access. False when the
+     * node did not confirm: the others may keep access until the grant runs out,
+     * and the screen says so. A child's phone can stop sharing, never start.
      */
-    suspend fun setShareCallServer(room: app.kinclude.core.CallRoom, on: Boolean) {
-        val s = callFor(room).spry
-        if (!on && s != null) s.stopSharing()
+    suspend fun setShareCallServer(room: app.kinclude.core.CallRoom, on: Boolean): Boolean {
+        if (on && isChild) return true
         prefs.edit().putBoolean("spry.share.${room.roomId}", on).apply()
+        val s = callFor(room).spry
+        val confirmed = if (on || s == null) true else s.stopSharing()
         runCatching { s?.maintain() }
         changed()
+        return confirmed
     }
 
     /**
-     * Whether this phone uses the call server at [host] that [from] shares in a room.
-     * Whoever runs it sees this phone's internet address, so an adult is asked, per
-     * room and per host, and the answer is kept on this phone. A child's phone follows
-     * [CHILD_SHARED_CALL_SERVER].
+     * The per-host check, in the shape of KithMoot's `mayUse`: whether this phone
+     * may use the call server the member [host] runs. Whoever runs it sees this
+     * phone's internet address.
+     *
+     * - A host the person said no to is never used ("Stop using"; KithMoot has no
+     *   such list).
+     * - An adult's phone: KithMoot's rule, [app.kinclude.core.memberRelayAllowed].
+     *   Asked once per host, for every room, and only with "Always relay calls" on.
+     * - A child's phone: only a server one of its own guardians runs, without
+     *   asking, whatever "Always relay calls" says. Anyone else's would need a
+     *   guardian to approve that host, and there is no way to do that yet, so it
+     *   is refused. THE KITHMOOT MAINTAINER'S VIEW OF 14 DEC 2026; THE OWNER HAS NOT YET SAID THEY AGREE.
      */
-    fun usesSharedCallServer(roomId: String, host: String, from: String): Boolean {
+    fun mayUseCallServer(host: String?): Boolean {
         val h = _household.value ?: return false
-        if (h.data.child) return when (CHILD_SHARED_CALL_SERVER) {
-            app.kinclude.core.ChildSharedServerRule.GUARDIAN_ONLY -> h.data.guardians.any { it.pk == from }
-            app.kinclude.core.ChildSharedServerRule.NEVER -> false
-            app.kinclude.core.ChildSharedServerRule.ASK_CHILD -> host in agreedCallServers(roomId)
-        }
-        return host in agreedCallServers(roomId)
+        if (host != null && host in hostChoices("spry.declined")) return false
+        if (h.data.child) return host != null && h.data.guardians.any { it.pk == host }
+        return app.kinclude.core.memberRelayAllowed(relayOnly, h.me, host, hostChoices("spry.consent"))
     }
-    /** Whether the person on this phone is the one who decides about shared call servers. */
-    val asksAboutSharedCallServers: Boolean
-        get() = _household.value?.data?.child != true || CHILD_SHARED_CALL_SERVER == app.kinclude.core.ChildSharedServerRule.ASK_CHILD
-    private fun agreedCallServers(roomId: String): Set<String> = prefs.getStringSet("spry.use.$roomId", emptySet()) ?: emptySet()
-    fun setUseSharedCallServer(roomId: String, host: String, use: Boolean) {
-        val next = agreedCallServers(roomId).toMutableSet().apply { if (use) add(host) else remove(host) }
-        prefs.edit().putStringSet("spry.use.$roomId", next).apply()
+    /** Whether [host] would be usable but for the person's own "stop using": what lets a child take that back. */
+    fun mayUseCallServerIfNotDeclined(host: String): Boolean =
+        _household.value?.let { h -> if (h.data.child) h.data.guardians.any { it.pk == host } else true } == true
+    /** Whether the person on this phone can say yes to a host: an adult can; a child can only say no. */
+    val choosesCallServers: Boolean get() = !isChild
+    /** Kept on this phone only, each entry `<me>:<host>` as KithMoot's consent list is. */
+    private fun hostChoices(key: String): Set<String> {
+        val me = _household.value?.me ?: return emptySet()
+        return (prefs.getStringSet(key, emptySet()) ?: emptySet()).filter { it.startsWith("$me:") }.map { it.substringAfter(':') }.toSet()
+    }
+    private fun setHostChoice(key: String, host: String, on: Boolean) {
+        val me = _household.value?.me ?: return
+        val next = (prefs.getStringSet(key, emptySet()) ?: emptySet()).toMutableSet().apply { if (on) add("$me:$host") else remove("$me:$host") }
+        prefs.edit().putStringSet(key, next).apply()
+    }
+    /** The person's choice about the server [host] runs: use it, or stop using it. */
+    fun setUseCallServer(host: String, use: Boolean) {
+        setHostChoice("spry.declined", host, !use)
+        if (use && !isChild) setHostChoice("spry.consent", host, true)
+        if (!use) setHostChoice("spry.consent", host, false)
         changed()
     }
 
@@ -389,11 +410,5 @@ class AppGraph(private val context: Context) {
     companion object {
         val DEFAULT_RELAYS = listOf("wss://relay.primal.net", "wss://relay.snort.social", "wss://relay.damus.io")
         val DEFAULT_ICE = listOf("stun:stun.cloudflare.com:3478")
-        /**
-         * OPEN DESIGN CHOICE, not settled: what a child's phone does with a call server
-         * shared in a room. As built, it uses only one that its own guardian shares, and
-         * nobody else's. The other rules are in [app.kinclude.core.ChildSharedServerRule].
-         */
-        val CHILD_SHARED_CALL_SERVER = app.kinclude.core.ChildSharedServerRule.GUARDIAN_ONLY
     }
 }

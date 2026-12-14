@@ -351,7 +351,7 @@ private fun PeopleSheet(graph: AppGraph, h: Household, room: KincludeRoom, v: Ro
                         }, Modifier.fillMaxWidth()) { Text("Send ${p.name ?: names(p.invitee)} a KithMoot link") }
                     }
                 }
-                if (graph.spryPairing != null && !room.madeHere && v.reading) {
+                if (graph.spryPairing != null && !room.madeHere && v.reading && (graph.choosesCallServers || graph.sharesCallServer(room.roomId))) {
                     HorizontalDivider()
                     ShareCallServer(graph, room)
                 }
@@ -435,20 +435,22 @@ internal fun ShareCallServer(graph: AppGraph, room: app.kinclude.core.CallRoom) 
         androidx.compose.material3.Switch(on, { next ->
             busy = true; problem = null
             scope.launch {
-                // The switch moves only once it is true: off means the node confirmed the others' access is ending.
-                try { graph.setShareCallServer(room, next) }
-                catch (e: kotlinx.coroutines.CancellationException) { throw e }
-                catch (e: Exception) { problem = "Your call server did not confirm, so it is still shared here and the others can still call through it. Try again." }
+                // Off is off on this phone at once; whether the others' access is ending is the node's to confirm.
+                val confirmed = try { graph.setShareCallServer(room, next) }
+                    catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                    catch (e: Exception) { false }
+                if (!confirmed) problem = "Sharing is off on this phone, but your call server did not confirm. The others may still be able to call through it until their access runs out."
                 on = graph.sharesCallServer(room.roomId); busy = false
             }
-        }, enabled = !busy)
+        }, enabled = !busy && (on || graph.choosesCallServers))
     }
 }
 
 /**
- * Call servers other members share in this room. Whoever runs one sees this
- * phone's internet address whenever a call here goes through it, so it is
- * used only after the person says yes, for this room and that server.
+ * Call servers shared in this room. Whoever runs one sees this phone's
+ * internet address whenever a call here goes through it. The rule for using
+ * one is [AppGraph.mayUseCallServer]; this says what it decided, and lets the
+ * person choose where the choice is theirs.
  */
 @Composable
 internal fun SharedCallServers(graph: AppGraph, room: app.kinclude.core.CallRoom, names: (String) -> String) {
@@ -456,19 +458,22 @@ internal fun SharedCallServers(graph: AppGraph, room: app.kinclude.core.CallRoom
     if (offered.isEmpty()) return
     HorizontalDivider()
     for (o in offered) {
-        val who = names(o.from)
+        val host = o.host
+        val who = host?.let(names)
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
-                Text("$who shares a call server here", fontWeight = FontWeight.SemiBold)
+                Text(if (who != null) "$who shares a call server here" else "A call server is shared here", fontWeight = FontWeight.SemiBold)
                 Text(when {
-                    !graph.asksAboutSharedCallServers && o.accepted -> "Calls on this phone can go through ${o.host}, because $who is this phone's parent or carer."
-                    !graph.asksAboutSharedCallServers -> "This phone does not use ${o.host}: only a parent or carer's call server is used here."
-                    o.accepted -> "Your calls here can go through ${o.host}. Whoever runs it can see this phone's internet address."
-                    else -> "If you use ${o.host}, your calls here can go through it, and whoever runs it can see this phone's internet address."
+                    who == null && o.usable -> "Calls here can go through ${o.where}. Nobody in the room can be named as running it, and whoever does can see this phone's internet address."
+                    who == null -> "This phone does not use ${o.where}: nobody in the room can be named as running it."
+                    o.usable -> "Your calls here can go through ${o.where}. $who can see this phone's internet address when they do."
+                    !graph.choosesCallServers && !graph.mayUseCallServerIfNotDeclined(host!!) -> "This phone does not use ${o.where}: only a parent or carer's call server is used here."
+                    else -> "If you use ${o.where}, your calls can go through it, here and in other rooms, and $who can see this phone's internet address when they do."
                 }, style = MaterialTheme.typography.bodySmall)
             }
-            if (graph.asksAboutSharedCallServers)
-                androidx.compose.material3.Switch(o.accepted, { use -> graph.setUseSharedCallServer(room.roomId, o.host, use) })
+            // An adult can say yes or stop; a child can stop using a guardian's, and take that back.
+            if (host != null && (graph.choosesCallServers || graph.mayUseCallServerIfNotDeclined(host)))
+                androidx.compose.material3.Switch(o.usable, { use -> graph.setUseCallServer(host, use) })
         }
     }
 }
