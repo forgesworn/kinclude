@@ -387,6 +387,41 @@ fun memberRelayAllowed(relayOnly: Boolean, self: String, host: String?, consente
     !relayOnly || host != null && (host == self || host in consented)
 
 /**
+ * Who is asking the per-host check, as the phone knows them. [adult] is true
+ * only for a phone known to be an adult's: one whose kind is unknown,
+ * unreadable or disputed is a child's, which is the side that fails safe.
+ */
+data class CallServerChooser(
+    val self: String,
+    val adult: Boolean,
+    /** A child's own guardians. */
+    val guardians: Set<String>,
+    val relayOnly: Boolean,
+    /** Host members the person chose to use, once each. */
+    val consented: Set<String>,
+    /** Host members the person said to stop using. */
+    val declined: Set<String>,
+)
+
+/**
+ * Kinclude's answer to the per-host check: whether this phone may use the
+ * call server the member [host] runs (null: nobody can be named).
+ *
+ * - A host the person said to stop using is never used.
+ * - An adult's phone: KithMoot's rule, [memberRelayAllowed].
+ * - A child's phone: only a server one of its own guardians runs, without
+ *   asking, whatever "Always relay calls" says and whatever was consented to.
+ *   Anyone else's would need a guardian's approval of that host, which does
+ *   not exist yet, so it is refused. The KithMoot maintainer's view of 14 December 2026; the
+ *   owner has not yet said they agree.
+ */
+fun mayUseCallServer(who: CallServerChooser, host: String?): Boolean {
+    if (host != null && host in who.declined) return false
+    if (!who.adult) return host != null && host in who.guardians
+    return memberRelayAllowed(who.relayOnly, who.self, host, who.consented)
+}
+
+/**
  * One room's call server: KithMoot's `SpryRoomAccess`, cut to what Kinclude
  * needs. A paired phone holds its own grant in the room and registers its own
  * key, so its calls use its own server everywhere. It shares that server (puts

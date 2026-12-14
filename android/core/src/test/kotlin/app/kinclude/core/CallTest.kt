@@ -135,6 +135,24 @@ class CallTest {
         samCall.close(); dadCall.close(); h.close()
     }
 
+    @Test fun alwaysRelayCallsRefusesACallWithNothingToRelayThrough() = runBlocking {
+        val h = household(Tier.FIRST_MESSAGES)
+        val env = FakeEnv("Sam")
+        // Only an address-lookup server typed in: with "Always relay calls" on, the call is not started.
+        val stunOnly = call(h.samRoom, env, listOf(IceServer("stun:stun.example:3478"))).also { it.relayOnly = { true } }
+        try { stunOnly.join(withVideo = false); org.junit.Assert.fail("joined with no relay") } catch (e: CallException) {
+            assertTrue(e.message!!.contains("Always relay calls"))
+        }
+        assertEquals(RoomCall.Status.IDLE, stunOnly.status)
+        assertTrue("the microphone was never opened", env.asked.isEmpty())
+        // With a relay typed in, the same setting lets it start.
+        val relayed = call(h.samRoom, FakeEnv("Sam"), listOf(IceServer("turn:node.example:3478", "1000:a", "x"))).also { it.relayOnly = { true } }
+        relayed.join(withVideo = false)
+        assertEquals(RoomCall.Status.ON, relayed.status)
+        assertEquals(null, relayed.notice)
+        relayed.leave()
+    }
+
     @Test fun aFreshCallServerLoginReachesALiveCallWithoutDroppingIt() = runBlocking {
         val h = household(Tier.FIRST_MESSAGES)
         val first = listOf(IceServer("turn:node.example:3478", "1000:a", "x"))

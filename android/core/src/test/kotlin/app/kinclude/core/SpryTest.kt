@@ -234,6 +234,45 @@ class SpryTest {
         assertEquals(listOf(SharedCallServer(null, node.host, false)), kid.offered())
     }
 
+    private val me = "aa".repeat(32); private val mum = "bb".repeat(32); private val friend = "cc".repeat(32)
+    private fun adult(relayOnly: Boolean, consented: Set<String> = emptySet(), declined: Set<String> = emptySet()) =
+        CallServerChooser(me, adult = true, guardians = emptySet(), relayOnly, consented, declined)
+    private fun child(relayOnly: Boolean, consented: Set<String> = emptySet(), declined: Set<String> = emptySet(), guardians: Set<String> = setOf(mum)) =
+        CallServerChooser(me, adult = false, guardians, relayOnly, consented, declined)
+
+    @Test fun anAdultsPhoneFollowsKithMootsRule() {
+        assertTrue("relay-only off: used without asking", mayUseCallServer(adult(false), friend))
+        assertTrue(mayUseCallServer(adult(false), null))
+        assertFalse("relay-only on, not chosen", mayUseCallServer(adult(true), friend))
+        assertTrue("relay-only on, chosen", mayUseCallServer(adult(true, consented = setOf(friend)), friend))
+        assertFalse("a choice names one member, not another", mayUseCallServer(adult(true, consented = setOf(friend)), mum))
+        assertFalse("relay-only on, nobody can be named", mayUseCallServer(adult(true, consented = setOf(friend)), null))
+    }
+
+    @Test fun stopUsingOverridesAConsentAndTheNoQuestionCase() {
+        assertFalse(mayUseCallServer(adult(true, consented = setOf(friend), declined = setOf(friend)), friend))
+        assertFalse(mayUseCallServer(adult(false, declined = setOf(friend)), friend))
+        assertTrue("and names only that member", mayUseCallServer(adult(false, declined = setOf(friend)), mum))
+    }
+
+    @Test fun aChildsPhoneUsesOnlyAGuardiansServer() {
+        for (relayOnly in listOf(false, true)) {
+            assertTrue("a guardian's, without asking", mayUseCallServer(child(relayOnly), mum))
+            assertFalse("nobody else's", mayUseCallServer(child(relayOnly), friend))
+            assertFalse("even if the child had somehow consented", mayUseCallServer(child(relayOnly, consented = setOf(friend)), friend))
+            assertFalse("nor one nobody can be named for", mayUseCallServer(child(relayOnly), null))
+            assertFalse("and not a guardian's the child stopped using", mayUseCallServer(child(relayOnly, declined = setOf(mum)), mum))
+            assertFalse("a child with no guardian uses none", mayUseCallServer(child(relayOnly, guardians = emptySet()), mum))
+        }
+    }
+
+    @Test fun aPhoneNotKnownToBeAnAdultsIsAChilds() {
+        // The app passes adult = true only when the saved identity and the household both say so.
+        val unknown = CallServerChooser(me, adult = false, guardians = emptySet(), relayOnly = false, consented = setOf(friend), declined = emptySet())
+        assertFalse(mayUseCallServer(unknown, friend))
+        assertFalse(mayUseCallServer(unknown, null))
+    }
+
     @Test fun theHostCheckIsKithMootsRule() {
         val me = "aa".repeat(32); val them = "bb".repeat(32)
         assertTrue("without relay-only the address shows anyway", memberRelayAllowed(false, me, them, emptySet()))

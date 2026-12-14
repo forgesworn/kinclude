@@ -102,9 +102,22 @@ message the other way so a guardian learns what is on offer.
 `anotherMembersOfferDoesNotDisplaceTheOneInUse`,
 `aMarkedCopyNamesNobodyAndTwoUnmarkedPublishersNameNobody`,
 `theHostCheckIsKithMootsRule`.
-**Not tested:** `AppGraph.mayUseCallServer` itself (the adult, child and
-"stop using" cases are a few lines with no unit test); the screens; two
-phones for real.
+The rule itself is a pure function, `mayUseCallServer(CallServerChooser,
+host)` in `Spry.kt`, tested case by case: `anAdultsPhoneFollowsKithMootsRule`,
+`stopUsingOverridesAConsentAndTheNoQuestionCase`,
+`aChildsPhoneUsesOnlyAGuardiansServer` (a guardian's yes; anyone else's no,
+relay-only on or off, even if consented; a guardian's the child stopped
+using, no; no guardian, none), `aPhoneNotKnownToBeAnAdultsIsAChilds`.
+
+**Which phones count as an adult's.** A household file with its kind
+missing reads as an adult's (`HouseholdJson.kt`, `kind == "child"`), which
+would not fail safe. So `AppGraph.isChild` calls a phone an adult's only
+when the saved identity and the household both say so; anything unknown or
+disputed is a child's. The rule does not depend on the oversight tier.
+
+**Not tested:** the few lines in `AppGraph` that gather what the phone
+knows and hand it to the rule (including the two-source check above); the
+screens; two phones for real.
 
 ## 2. Withdrawing could report success when it had failed
 
@@ -171,8 +184,11 @@ joining had failed.
 
 **Tested** (fake node): the dropped pairing, in
 `aPairingTheNodeDroppedIsSaidAndUnpairingWaitsForTheNode`.
-**Not tested:** `RoomCall.join`'s refusal and `notice` have no unit test;
-none of the screens has been run. A problem that arises while a call is
+`CallTest.alwaysRelayCallsRefusesACallWithNothingToRelayThrough`: refused
+with only an address-lookup server, the microphone never opened; started
+with a relay typed in.
+**Not tested:** `RoomCall.notice` (the direct-route warning) has no unit
+test; none of the screens has been run. A problem that arises while a call is
 already on (a renewal failing) is still not shown.
 
 ## 4. Tested only against a fake node
@@ -260,8 +276,8 @@ Read from the code, not measured.
 
 ## What was run
 
-`./gradlew :core:test :net:test :app:compileDebugKotlin` with JDK 21: 79
+`./gradlew :core:test :net:test :app:compileDebugKotlin` with JDK 21: 84
 tests, 5 skipped (they need a live relay or a KithMoot build), none failed;
-the app compiles. No real node and no phone was used. A test build was made
-(package `app.kinclude.callfix`) from the first commit and not installed;
-it predates the rework and must be rebuilt before any phone test.
+the app compiles. No real node and no phone was used. A test build
+(package `app.kinclude.callfix`, version 0.2.5) is made from the head of
+the branch for the phone test, and has not been installed.

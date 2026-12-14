@@ -173,6 +173,7 @@ class AppGraph(private val context: Context) {
     }
 
     private suspend fun open(saved: IdentityStore.Saved) {
+        openedAsChild = saved.child
         val signer = identities.signer(saved, context, { signerBridge }, ::bunkerSigner)
         // A family's own relay asks each phone to sign in as its person (NIP-42); public relays never ask.
         val auth: suspend (String, String) -> dev.forgesworn.kithmoot.protocol.NostrEvent = { relay, challenge ->
@@ -338,7 +339,14 @@ class AppGraph(private val context: Context) {
     /** "Share my call server here", for a room this phone did not make. Kept on this phone only. */
     fun sharesCallServer(roomId: String): Boolean = prefs.getBoolean("spry.share.$roomId", false)
 
-    private val isChild: Boolean get() = _household.value?.data?.child == true
+    /** What the saved identity says this phone is, set when it opens: the household's file says it too. */
+    @Volatile private var openedAsChild: Boolean? = null
+    /**
+     * A phone is an adult's only when both the saved identity and the household say so. A
+     * household file with its kind missing reads as an adult's (HouseholdJson), so one
+     * source is not enough: anything unknown or disputed is treated as a child's.
+     */
+    private val isChild: Boolean get() = !(openedAsChild == false && _household.value?.data?.child == false)
 
     /**
      * Turn sharing on or off, in KithMoot's order: off takes effect on this phone
@@ -357,28 +365,18 @@ class AppGraph(private val context: Context) {
     }
 
     /**
-     * The per-host check, in the shape of KithMoot's `mayUse`: whether this phone
-     * may use the call server the member [host] runs. Whoever runs it sees this
-     * phone's internet address.
-     *
-     * - A host the person said no to is never used ("Stop using"; KithMoot has no
-     *   such list).
-     * - An adult's phone: KithMoot's rule, [app.kinclude.core.memberRelayAllowed].
-     *   Asked once per host, for every room, and only with "Always relay calls" on.
-     * - A child's phone: only a server one of its own guardians runs, without
-     *   asking, whatever "Always relay calls" says. Anyone else's would need a
-     *   guardian to approve that host, and there is no way to do that yet, so it
-     *   is refused. THE KITHMOOT MAINTAINER'S VIEW OF 14 DEC 2026; THE OWNER HAS NOT YET SAID THEY AGREE.
+     * The per-host check, in the shape of KithMoot's `mayUse`: whether this phone may use the
+     * call server the member [host] runs. The rule is [app.kinclude.core.mayUseCallServer];
+     * this hands it what the phone knows.
      */
     fun mayUseCallServer(host: String?): Boolean {
         val h = _household.value ?: return false
-        if (host != null && host in hostChoices("spry.declined")) return false
-        if (h.data.child) return host != null && h.data.guardians.any { it.pk == host }
-        return app.kinclude.core.memberRelayAllowed(relayOnly, h.me, host, hostChoices("spry.consent"))
+        return app.kinclude.core.mayUseCallServer(app.kinclude.core.CallServerChooser(h.me, !isChild, h.data.guardians.map { it.pk }.toSet(),
+            relayOnly, hostChoices("spry.consent"), hostChoices("spry.declined")), host)
     }
     /** Whether [host] would be usable but for the person's own "stop using": what lets a child take that back. */
     fun mayUseCallServerIfNotDeclined(host: String): Boolean =
-        _household.value?.let { h -> if (h.data.child) h.data.guardians.any { it.pk == host } else true } == true
+        _household.value?.let { h -> if (isChild) h.data.guardians.any { it.pk == host } else true } == true
     /** Whether the person on this phone can say yes to a host: an adult can; a child can only say no. */
     val choosesCallServers: Boolean get() = !isChild
     /** Kept on this phone only, each entry `<me>:<host>` as KithMoot's consent list is. */
