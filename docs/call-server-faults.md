@@ -240,9 +240,28 @@ kithmoot-android `main` `83733c1d`; the node is
    a child's phone report to its guardians each server offered to it? Both
    "a guardian approves that host first" and "guardians told" need that.
 
-## How often a phone asks the node## What was run
+## How often a phone asks the node (unchanged by this branch)
+
+Read from the code, not measured.
+
+- **No timer outside a call.** A room left open asks the node for nothing
+  on a clock. `RoomSpry.maintain` runs when the room's call is first set
+  up, when the room's roster of devices changes (`Call.kt`, `onRoster`),
+  and when the person pairs or changes sharing. It asks for a grant only
+  when the one held has under six minutes left (`SPRY_REGRANT_SECONDS`;
+  a grant lasts about 30 days), and writes device keys only when there is
+  a key to add, remove or seal.
+- **During a call only**, each device on it checks every 30 seconds
+  (`heartbeatMs`) and fetches a new login when the one held has under 90
+  seconds left (`SPRY_RENEW_SECONDS`). A login lasts five minutes, so that
+  is one credentials request about every three and a half minutes, per
+  device, per call server it uses (its own, and a shared one it agreed to).
+- Joining a call asks once (`prepare`): the grant if due, then a login.
+
+## What was run
 
 `./gradlew :core:test :net:test :app:compileDebugKotlin` with JDK 21: 79
-tests
 tests, 5 skipped (they need a live relay or a KithMoot build), none failed;
-the app compiles. No APK was built or installed, and no phone was used.
+the app compiles. No real node and no phone was used. A test build was made
+(package `app.kinclude.callfix`) from the first commit and not installed;
+it predates the rework and must be rebuilt before any phone test.
