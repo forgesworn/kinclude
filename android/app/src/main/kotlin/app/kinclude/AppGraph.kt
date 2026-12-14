@@ -346,7 +346,7 @@ class AppGraph(private val context: Context) {
      * household file with its kind missing reads as an adult's (HouseholdJson), so one
      * source is not enough: anything unknown or disputed is treated as a child's.
      */
-    private val isChild: Boolean get() = !(openedAsChild == false && _household.value?.data?.child == false)
+    private val isChild: Boolean get() = !app.kinclude.core.knownAdult(openedAsChild, _household.value?.data?.child)
 
     /**
      * Turn sharing on or off, in KithMoot's order: off takes effect on this phone

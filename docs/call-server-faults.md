@@ -70,8 +70,9 @@ Code: `core/.../Spry.kt` (`RoomSpry.onSharedOffer`, `live`, `shared`,
 (`mayUseCallServer`, `setUseCallServer`); `app/.../ui/Chat.kt`
 (`SharedCallServers`, in the room's people list).
 
-**A child's phone: the KithMoot maintainer's view of 14 December 2026; the owner has not yet
-said they agree.** His rule: a guardian's own server without asking; any
+**A child's phone: the KithMoot maintainer's view of 14 December 2026; the owner, asked the
+same day, said to go with a clear line of direction, and this is being
+built as the working rule. Not yet a decision with both names.** His rule: a guardian's own server without asking; any
 other member's only after a guardian approves that host, sent privately to
 the child's phone; the child can always stop using or sharing, but cannot
 pair a node or start sharing; at *Nearly grown* the child decides like an
@@ -111,13 +112,14 @@ using, no; no guardian, none), `aPhoneNotKnownToBeAnAdultsIsAChilds`.
 
 **Which phones count as an adult's.** A household file with its kind
 missing reads as an adult's (`HouseholdJson.kt`, `kind == "child"`), which
-would not fail safe. So `AppGraph.isChild` calls a phone an adult's only
-when the saved identity and the household both say so; anything unknown or
-disputed is a child's. The rule does not depend on the oversight tier.
+would not fail safe. So a phone is an adult's only when the saved identity
+and the household both say so; anything unknown or disputed is a child's
+(`knownAdult` in `Spry.kt`, tested in `onlyAPhoneBothRecordsCallAnAdultsIsOne`).
+The rule does not depend on the oversight tier.
 
-**Not tested:** the few lines in `AppGraph` that gather what the phone
-knows and hand it to the rule (including the two-source check above); the
-screens; two phones for real.
+**Not tested:** the lines in `AppGraph` that read the two records and the
+person's choices and hand them to the rule; the screens; two phones for
+real.
 
 ## 2. Withdrawing could report success when it had failed
 
@@ -276,8 +278,13 @@ Read from the code, not measured.
 
 ## What was run
 
-`./gradlew :core:test :net:test :app:compileDebugKotlin` with JDK 21: 84
-tests, 5 skipped (they need a live relay or a KithMoot build), none failed;
-the app compiles. No real node and no phone was used. A test build
+`./gradlew :core:test :net:test :app:compileDebugKotlin` with JDK 21: 85
+tests, 5 skipped (they need a live relay or a KithMoot build). At the last
+commit, 84 passed and one failed in two full runs:
+`Nip46Test.anApprovalPageIsHandedOnAndTheRequestWaitsForTheRealAnswer`,
+the timing test that also failed once in CI on `main`. It is not touched by
+this branch, passed in every earlier run here, and passed when run with
+`SpryTest` on their own straight after; the machine was under load
+(load average about 9). The app compiles. No real node and no phone was used. A test build
 (package `app.kinclude.callfix`, version 0.2.5) is made from the head of
 the branch for the phone test, and has not been installed.

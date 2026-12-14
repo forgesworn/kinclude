@@ -266,6 +266,12 @@ class SpryTest {
         }
     }
 
+    @Test fun onlyAPhoneBothRecordsCallAnAdultsIsOne() {
+        assertTrue(knownAdult(identitySaysChild = false, householdSaysChild = false))
+        for ((identity, household) in listOf(true to true, true to false, false to true, null to false, false to null, null to null, null to true, true to null))
+            assertFalse("identity $identity, household $household", knownAdult(identity, household))
+    }
+
     @Test fun aPhoneNotKnownToBeAnAdultsIsAChilds() {
         // The app passes adult = true only when the saved identity and the household both say so.
         val unknown = CallServerChooser(me, adult = false, guardians = emptySet(), relayOnly = false, consented = setOf(friend), declined = emptySet())

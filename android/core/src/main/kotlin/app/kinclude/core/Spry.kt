@@ -404,6 +404,15 @@ data class CallServerChooser(
 )
 
 /**
+ * Whether a phone is known to be an adult's: only when the saved identity and
+ * the household's own record both say it is not a child's. Either one missing
+ * (null), or the two disagreeing, makes it a child's. One record is not
+ * enough: a household file with its kind missing reads as an adult's.
+ */
+fun knownAdult(identitySaysChild: Boolean?, householdSaysChild: Boolean?): Boolean =
+    identitySaysChild == false && householdSaysChild == false
+
+/**
  * Kinclude's answer to the per-host check: whether this phone may use the
  * call server the member [host] runs (null: nobody can be named).
  *
@@ -413,7 +422,8 @@ data class CallServerChooser(
  *   asking, whatever "Always relay calls" says and whatever was consented to.
  *   Anyone else's would need a guardian's approval of that host, which does
  *   not exist yet, so it is refused. The KithMoot maintainer's view of 14 December 2026; the
- *   owner has not yet said they agree.
+ *   owner, asked the same day, said to go with a clear line of direction, and
+ *   this is built as the working rule. Not yet a decision with both names.
  */
 fun mayUseCallServer(who: CallServerChooser, host: String?): Boolean {
     if (host != null && host in who.declined) return false
