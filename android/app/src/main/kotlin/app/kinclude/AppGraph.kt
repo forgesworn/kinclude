@@ -100,22 +100,35 @@ class AppGraph(private val context: Context) {
             return pairingCache
         }
 
+    /** The node answered that it no longer holds this phone's pairing: said on the settings screen until the person unpairs. */
+    var spryDropped: Boolean
+        get() = prefs.getBoolean("spry.dropped", false)
+        private set(value) { prefs.edit().putBoolean("spry.dropped", value).apply() }
+
     /** Pair with a call server from the link its owner made. */
     suspend fun pairCallServer(link: String) {
         val pair = spry.pair(app.kinclude.core.SpryPairLink.parse(link, System.currentTimeMillis() / 1000))
         kotlinx.coroutines.withContext(Dispatchers.IO) { spryFile.write(pair.toJson().toString()) }
-        pairingCache = pair; pairingLoaded = true
+        pairingCache = pair; pairingLoaded = true; spryDropped = false
         roomCalls.values.forEach { c -> scope.launch { runCatching { c.spry?.maintain() } } }
         changed()
     }
 
-    /** Unpair: the node forgets this phone, and every room's grant goes with it. */
-    suspend fun unpairCallServer() {
+    /**
+     * Unpair: the node forgets this phone, and every room's grant goes with it.
+     * The pairing's key is the only thing that can ask the node to do that, so it
+     * is kept until the node confirms: when it does not, this throws and the phone
+     * stays paired. [anyway] removes it from this phone regardless, for a node that
+     * is gone for good; the pairing then stands at the node, against its limit of
+     * 16, until its owner removes it there.
+     */
+    suspend fun unpairCallServer(anyway: Boolean = false) {
         val pair = spryPairing ?: return
+        val confirmed = runCatching { spry.unpair(pair) }
+        if (confirmed.isFailure && !anyway) throw confirmed.exceptionOrNull()!!
         roomCalls.values.forEach { c -> runCatching { c.spry?.leave() } }
-        runCatching { spry.unpair(pair) }
         kotlinx.coroutines.withContext(Dispatchers.IO) { spryFile.delete() }
-        pairingCache = null
+        pairingCache = null; spryDropped = false
         changed()
     }
     private val otherPools = java.util.concurrent.CopyOnWriteArrayList<RelayPool>()
@@ -277,13 +290,19 @@ class AppGraph(private val context: Context) {
             identities.restore(saved)
         }
         if (c.relays.isNotEmpty()) relays = c.relays
-        if (c.callServers.isNotEmpty()) iceServers = c.callServers
+        // An empty list is a choice the person made (no call servers, not even the default): it comes back as it was.
+        c.callServers?.let { iceServers = it }
         open(identities.load()!!)
         backedUp() // after opening, so the rooms it counts are the ones the backup brought back
     }
 
     fun forget() {
         pairingOffer?.cancel?.invoke(); pairingOffer = null
+        // Tell the call server too, while the pairing's key is still in hand. Forgetting does not
+        // wait on it: if the node cannot be reached the pairing stands there until its owner removes it.
+        spryPairing?.let { pair -> scope.launch { kotlinx.coroutines.withTimeoutOrNull(15_000) {
+            runCatching { spry.unpair(pair) }.onFailure { android.util.Log.w("Kinclude", "the call server was not told this phone is gone: ${it.message}") }
+        } } }
         roomCalls.values.forEach { c -> scope.launch { c.close() } }
         roomCalls.clear()
         _household.value?.close()
@@ -293,6 +312,8 @@ class AppGraph(private val context: Context) {
         identities.delete()
         store.delete()
         spryFile.delete(); pairingCache = null
+        prefs.edit().remove("spry.dropped").apply()
+        prefs.all.keys.filter { it.startsWith("spry.share.") || it.startsWith("spry.use.") }.let { keys -> prefs.edit().apply { keys.forEach(::remove) }.apply() }
         prefs.edit().remove("backup.at").remove("backup.rooms").apply()
         _household.value = null
         changed()
@@ -301,9 +322,12 @@ class AppGraph(private val context: Context) {
     fun callFor(room: app.kinclude.core.CallRoom): RoomCall = synchronized(roomCalls) {
         roomCalls.getOrPut(room.roomId) {
             RoomCall(room, calls, iceServers.map { WebRtcCalls.ice(it) }, onChange = { changed() }).also { c ->
+                c.relayOnly = { relayOnly }
                 val ctx = room.callContext()
                 c.spry = app.kinclude.core.RoomSpry(spry, { spryPairing }, room.roomId, ctx.deviceSk, ctx.me, ctx.device, room.madeHere,
-                    { sharesCallServer(room.roomId) }, { c.spryRoster() }, { room.removedPeople() }, { c.publishOffer(it) })
+                    { sharesCallServer(room.roomId) }, { c.spryRoster() }, { room.removedPeople() }, { c.publishOffer(it) },
+                    accepts = { host, from -> usesSharedCallServer(room.roomId, host, from) },
+                    onDropped = { if (!spryDropped) { spryDropped = true; changed() } })
                 c.watch()
             }
         }
@@ -315,10 +339,42 @@ class AppGraph(private val context: Context) {
 
     /** "Share my call server here", for a room this phone did not make. Kept on this phone only. */
     fun sharesCallServer(roomId: String): Boolean = prefs.getBoolean("spry.share.$roomId", false)
+
+    /**
+     * Turn sharing on or off. Turning it off is done only once the node has confirmed
+     * it dropped the room's access: until then the others can still call through it,
+     * so the switch stays on and this throws for the screen to say so.
+     */
     suspend fun setShareCallServer(room: app.kinclude.core.CallRoom, on: Boolean) {
+        val s = callFor(room).spry
+        if (!on && s != null) s.stopSharing()
         prefs.edit().putBoolean("spry.share.${room.roomId}", on).apply()
-        val s = callFor(room).spry ?: return
-        if (on) runCatching { s.maintain() } else runCatching { s.stopSharing(); s.maintain() }
+        runCatching { s?.maintain() }
+        changed()
+    }
+
+    /**
+     * Whether this phone uses the call server at [host] that [from] shares in a room.
+     * Whoever runs it sees this phone's internet address, so an adult is asked, per
+     * room and per host, and the answer is kept on this phone. A child's phone follows
+     * [CHILD_SHARED_CALL_SERVER].
+     */
+    fun usesSharedCallServer(roomId: String, host: String, from: String): Boolean {
+        val h = _household.value ?: return false
+        if (h.data.child) return when (CHILD_SHARED_CALL_SERVER) {
+            app.kinclude.core.ChildSharedServerRule.GUARDIAN_ONLY -> h.data.guardians.any { it.pk == from }
+            app.kinclude.core.ChildSharedServerRule.NEVER -> false
+            app.kinclude.core.ChildSharedServerRule.ASK_CHILD -> host in agreedCallServers(roomId)
+        }
+        return host in agreedCallServers(roomId)
+    }
+    /** Whether the person on this phone is the one who decides about shared call servers. */
+    val asksAboutSharedCallServers: Boolean
+        get() = _household.value?.data?.child != true || CHILD_SHARED_CALL_SERVER == app.kinclude.core.ChildSharedServerRule.ASK_CHILD
+    private fun agreedCallServers(roomId: String): Set<String> = prefs.getStringSet("spry.use.$roomId", emptySet()) ?: emptySet()
+    fun setUseSharedCallServer(roomId: String, host: String, use: Boolean) {
+        val next = agreedCallServers(roomId).toMutableSet().apply { if (use) add(host) else remove(host) }
+        prefs.edit().putStringSet("spry.use.$roomId", next).apply()
         changed()
     }
 
@@ -333,5 +389,11 @@ class AppGraph(private val context: Context) {
     companion object {
         val DEFAULT_RELAYS = listOf("wss://relay.primal.net", "wss://relay.snort.social", "wss://relay.damus.io")
         val DEFAULT_ICE = listOf("stun:stun.cloudflare.com:3478")
+        /**
+         * OPEN DESIGN CHOICE, not settled: what a child's phone does with a call server
+         * shared in a room. As built, it uses only one that its own guardian shares, and
+         * nobody else's. The other rules are in [app.kinclude.core.ChildSharedServerRule].
+         */
+        val CHILD_SHARED_CALL_SERVER = app.kinclude.core.ChildSharedServerRule.GUARDIAN_ONLY
     }
 }

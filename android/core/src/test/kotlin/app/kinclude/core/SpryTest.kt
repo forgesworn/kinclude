@@ -39,6 +39,11 @@ class FakeSpry(val host: String = "node.example.org", var clock: Long = 1_800_00
     val grants = HashMap<String, Grant>() // scope -> grant
     val requests = ArrayList<String>()
     var loginCount = 0
+    /** The node cannot be reached: every request fails as a dead connection does. */
+    var down = false
+    fun pairingCount() = pairings.size
+    /** The owner removes a pairing at the node, as its own screen lets them. */
+    fun dropPairings() { pairings.clear(); grants.clear() }
 
     fun pairingLink(): String {
         val code = Entropy.bytes(32).let { Base64.getUrlEncoder().withoutPadding().encodeToString(it) }
@@ -52,6 +57,7 @@ class FakeSpry(val host: String = "node.example.org", var clock: Long = 1_800_00
     override suspend fun post(url: String, body: ByteArray, authorization: String): Pair<Int, String> {
         val path = url.removePrefix(endpoint)
         requests += path
+        if (down) throw java.io.IOException("unreachable")
         val event = NostrEvent.fromJson(Json.parseToJsonElement(String(Base64.getDecoder().decode(authorization.removePrefix("Nostr ")))))
         if (event.kind != 27235 || !Events.verify(event) || event.tagValue("u") != url || event.tagValue("method") != "POST" ||
             event.tagValue("payload") != Digests.sha256(body).toHex()) return 401 to """{"error":"Sign in again."}"""
@@ -61,14 +67,18 @@ class FakeSpry(val host: String = "node.example.org", var clock: Long = 1_800_00
         fun refuse(code: Int, m: String) = code to """{"error":"$m"}"""
         return when (path) {
             "/v1/pairings/claim" -> {
-                if (!codes.remove(s("code"))) return refuse(403, "Approval required.")
+                // As the real node answers (spry-access, "/v1/pairings/claim"): 401 for a link used, expired, or over its 16 pairings.
+                if (pairings.size >= 16 || !codes.remove(s("code"))) return refuse(401, "This pairing link has expired. Open Spry and pair again.")
                 val id = token(); pairings[id] = signer
                 200 to buildJsonObject { put("version", 1); put("id", id); put("endpoint", endpoint) }.toString()
             }
-            "/v1/pairings/remove-self" -> { pairings.remove(s("id")); 200 to "{}" }
+            "/v1/pairings/remove-self" -> {
+                if (pairings[s("id")] != signer) return refuse(403, "Approval required.")
+                val id = s("id")!!; pairings.remove(id); grants.values.removeAll { it.pairing == id }; 200 to "{}"
+            }
             "/v1/grants" -> {
                 val id = s("pairing")!!
-                if (pairings[id] != signer) return refuse(403, "Approval required.")
+                if (pairings[id] != signer) return refuse(403, "Spry is no longer paired. Pair it again.")
                 val g = grants.getOrPut(s("scope")!!) { Grant(token(), id, 0) }
                 g.expiresAt = clock + 30L * 86400
                 200 to buildJsonObject { put("v", 1); put("endpoint", endpoint); put("token", g.token); put("expiresAt", g.expiresAt) }.toString()
@@ -118,15 +128,21 @@ class SpryTest {
     private fun room(pair: SpryPairing?, roomId: String, made: Boolean, roster: () -> List<SpryRosterRow>, published: MutableList<dev.forgesworn.kithmoot.protocol.SpryOffer>,
                      who: String = "aa".repeat(32)): Pair<RoomSpry, ByteArray> {
         val sk = Entropy.bytes(32)
-        return RoomSpry(client, { pair }, roomId, sk, who, dev.forgesworn.kithmoot.crypto.Schnorr.publicKeyHex(sk), made, { false }, roster, { emptySet() },
-            { published += it }, { node.clock }) to sk
+        return RoomSpry(client, { pair }, roomId, sk, who, dev.forgesworn.kithmoot.crypto.Schnorr.publicKeyHex(sk), made, { chosen }, roster, { removed },
+            { published += it }, { node.clock }, accepts = { host, from -> (host to from) in agreed }, onDropped = { dropped++ }) to sk
     }
+    /** What the person on the phone under test has agreed to: (host, member sharing it). */
+    private val agreed = HashSet<Pair<String, String>>()
+    private var chosen = false
+    private var removed = emptySet<String>()
+    private var dropped = 0
+    private val mumPk = "aa".repeat(32)
 
     @Test fun aPairingLinkIsClaimedAndRefusedTwice() = runBlocking {
         val link = node.pairingLink()
         val pair = client.pair(SpryPairLink.parse(link, node.clock))
         assertEquals(node.endpoint, pair.endpoint)
-        try { client.pair(SpryPairLink.parse(link, node.clock)); fail() } catch (e: SpryException) { assertEquals(403, e.status) }
+        try { client.pair(SpryPairLink.parse(link, node.clock)); fail() } catch (e: SpryException) { assertEquals(401, e.status) }
     }
 
     @Test fun anExpiredOrForeignLinkIsRefusedBeforeAnyRequest() {
@@ -153,9 +169,89 @@ class SpryTest {
         assertTrue("sealed once everyone present has a key", grant.sealed)
         assertTrue(kid.publicKey in grant.confirmed)
 
-        kid.onSharedOffer(published.single())
+        kid.onSharedOffer(published.single(), mumPk)
+        assertFalse("not used until the person agrees", kid.available())
+        assertTrue(kid.prepare().isEmpty())
+        assertEquals("and the node is never asked", 0, node.requests.count { it == "/v1/credentials" } - 1)
+        assertEquals(listOf(SharedCallServer(mumPk, node.host, false)), kid.offered())
+        agreed += node.host to mumPk
         assertTrue(kid.available())
         assertTrue(kid.prepare().isNotEmpty())
+    }
+
+    @Test fun anotherMembersOfferDoesNotDisplaceTheOneInUse() = runBlocking {
+        val other = FakeSpry("other.example.org", node.clock)
+        val elsewhere = SpryClient(other) { node.clock }
+        val rows = ArrayList<SpryRosterRow>()
+        val roomId = "55".repeat(32)
+        val published = ArrayList<dev.forgesworn.kithmoot.protocol.SpryOffer>()
+        val (mum, _) = room(client.pair(SpryPairLink.parse(node.pairingLink(), node.clock)), roomId, made = true, { rows }, published)
+        val (kid, _) = room(null, roomId, made = false, { rows }, ArrayList(), who = "bb".repeat(32))
+        rows += SpryRosterRow(mumPk, "d1", mum.publicKey, false)
+        rows += SpryRosterRow("bb".repeat(32), "d2", kid.publicKey, false)
+        mum.prepare()
+        kid.onSharedOffer(published.single(), mumPk)
+        agreed += node.host to mumPk
+        assertTrue(kid.prepare().let { it.isNotEmpty() && it.all { s -> s.urls.contains(node.host) } })
+
+        // Somebody else in the room offers their own node: it is listed, never contacted, and changes nothing.
+        val theirs = elsewhere.grant(elsewhere.pair(SpryPairLink.parse(other.pairingLink(), node.clock)), roomId)
+        val before = other.requests.size
+        kid.onSharedOffer(theirs, "cc".repeat(32))
+        assertTrue(kid.prepare().all { it.urls.contains(node.host) })
+        assertEquals(before, other.requests.size)
+        assertEquals(setOf(SharedCallServer(mumPk, node.host, true), SharedCallServer("cc".repeat(32), other.host, false)), kid.offered().toSet())
+
+        // A member removed from the room takes their offer with them.
+        removed = setOf(mumPk)
+        assertTrue(kid.offered().none { it.from == mumPk })
+        assertFalse(kid.available())
+    }
+
+    @Test fun turningSharingOffIsNotDoneUntilTheNodeConfirms() = runBlocking {
+        val pair = client.pair(SpryPairLink.parse(node.pairingLink(), node.clock))
+        val rows = ArrayList<SpryRosterRow>()
+        val published = ArrayList<dev.forgesworn.kithmoot.protocol.SpryOffer>()
+        chosen = true
+        val (dad, _) = room(pair, "66".repeat(32), made = false, { rows }, published)
+        rows += SpryRosterRow(mumPk, "d1", dad.publicKey, false)
+        dad.maintain()
+        val shared = published.single()
+
+        node.down = true
+        try { dad.stopSharing(); fail("a withdrawal the node never heard is not reported as done") } catch (_: SpryException) {}
+        node.down = false
+        assertEquals("the grant still stands at the node", shared.token, node.grants.values.single().token)
+        assertTrue("and this phone still has its own server", dad.prepare().isNotEmpty())
+
+        dad.stopSharing(); chosen = false
+        assertTrue(node.grants.isEmpty())
+        assertTrue("a fresh grant, never published, carries its own calls", dad.prepare().isNotEmpty())
+        assertTrue("only the grant since dropped was ever published", published.all { it.token == shared.token })
+        assertTrue(node.grants.values.single().token != shared.token)
+    }
+
+    @Test fun aPairingTheNodeDroppedIsSaidAndUnpairingWaitsForTheNode() = runBlocking {
+        val pair = client.pair(SpryPairLink.parse(node.pairingLink(), node.clock))
+        val rows = ArrayList<SpryRosterRow>()
+        val (mum, _) = room(pair, "77".repeat(32), made = true, { rows }, ArrayList())
+        rows += SpryRosterRow(mumPk, "d1", mum.publicKey, false)
+
+        node.down = true
+        try { client.unpair(pair); fail("the key is kept while the node has not confirmed") } catch (_: SpryException) {}
+        node.down = false
+        assertEquals(1, node.pairingCount())
+
+        node.dropPairings()
+        assertTrue(mum.prepare().isEmpty())
+        assertEquals(SPRY_DROPPED, mum.problem)
+        assertEquals(1, dropped)
+        client.unpair(pair) // nothing left to remove there: done
+    }
+
+    @Test fun theNodesSixteenPairingsAreItsLimit() = runBlocking {
+        repeat(16) { client.pair(SpryPairLink.parse(node.pairingLink(), node.clock)) }
+        try { client.pair(SpryPairLink.parse(node.pairingLink(), node.clock)); fail() } catch (e: SpryException) { assertEquals(401, e.status) }
     }
 
     @Test fun aSealedGrantRefusesAKeyNobodyRegistered() = runBlocking {
@@ -166,7 +262,8 @@ class SpryTest {
         rows += SpryRosterRow("aa".repeat(32), "d1", mum.publicKey, false)
         mum.prepare()
         val (stranger, _) = room(null, "22".repeat(32), made = false, { rows }, ArrayList(), who = "cc".repeat(32))
-        stranger.onSharedOffer(published.single())
+        stranger.onSharedOffer(published.single(), mumPk)
+        agreed += node.host to mumPk
         assertTrue(stranger.prepare().isEmpty())
         assertEquals(SPRY_SHARED_UNAVAILABLE, stranger.problem)
     }

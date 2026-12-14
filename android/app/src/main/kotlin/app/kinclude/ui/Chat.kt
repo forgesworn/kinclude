@@ -355,6 +355,7 @@ private fun PeopleSheet(graph: AppGraph, h: Household, room: KincludeRoom, v: Ro
                     HorizontalDivider()
                     ShareCallServer(graph, room)
                 }
+                if (v.reading) SharedCallServers(graph, room, names)
                 if (v.role == MemberRole.ADULT) {
                     HorizontalDivider()
                     Text("Invite", style = MaterialTheme.typography.titleSmall)
@@ -382,12 +383,19 @@ private fun PeopleSheet(graph: AppGraph, h: Household, room: KincludeRoom, v: Ro
 fun rememberCall(graph: AppGraph, room: app.kinclude.core.CallRoom, onStarted: () -> Unit): (Boolean) -> Unit {
     val scope = rememberCoroutineScope()
     var wantVideo by remember { mutableStateOf(false) }
+    var problem by remember { mutableStateOf<String?>(null) }
     val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { granted ->
         if (granted[Manifest.permission.RECORD_AUDIO] == true) scope.launch {
             val call = graph.callFor(room)
-            runCatching { call.join(wantVideo && granted[Manifest.permission.CAMERA] == true) }
-            onStarted()
+            // The call screen opens only for a call that was joined: a failure is said here instead.
+            try { call.join(wantVideo && granted[Manifest.permission.CAMERA] == true); onStarted() }
+            catch (e: kotlinx.coroutines.CancellationException) { throw e }
+            catch (e: Exception) { problem = e.message?.takeIf { e is app.kinclude.core.CallException || e is IllegalStateException } ?: "The call could not be joined. Try again." }
         }
+    }
+    problem?.let { said ->
+        AlertDialog(onDismissRequest = { problem = null }, confirmButton = { TextButton({ problem = null }) { Text("OK") } },
+            title = { Text("The call did not start") }, text = { Text(said) })
     }
     return { video ->
         wantVideo = video
@@ -415,12 +423,52 @@ internal fun LiveCallCard(graph: AppGraph, room: app.kinclude.core.CallRoom, nam
 internal fun ShareCallServer(graph: AppGraph, room: app.kinclude.core.CallRoom) {
     val scope = rememberCoroutineScope()
     var on by remember(room.roomId) { mutableStateOf(graph.sharesCallServer(room.roomId)) }
+    var busy by remember { mutableStateOf(false) }
+    var problem by remember { mutableStateOf<String?>(null) }
     Row(verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
             Text("Share my call server here", fontWeight = FontWeight.SemiBold)
             Text("Everyone in this room can then call through it. Turning it off stops their access within five minutes.",
                 style = MaterialTheme.typography.bodySmall)
+            problem?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
         }
-        androidx.compose.material3.Switch(on, { next -> on = next; scope.launch { graph.setShareCallServer(room, next) } })
+        androidx.compose.material3.Switch(on, { next ->
+            busy = true; problem = null
+            scope.launch {
+                // The switch moves only once it is true: off means the node confirmed the others' access is ending.
+                try { graph.setShareCallServer(room, next) }
+                catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                catch (e: Exception) { problem = "Your call server did not confirm, so it is still shared here and the others can still call through it. Try again." }
+                on = graph.sharesCallServer(room.roomId); busy = false
+            }
+        }, enabled = !busy)
+    }
+}
+
+/**
+ * Call servers other members share in this room. Whoever runs one sees this
+ * phone's internet address whenever a call here goes through it, so it is
+ * used only after the person says yes, for this room and that server.
+ */
+@Composable
+internal fun SharedCallServers(graph: AppGraph, room: app.kinclude.core.CallRoom, names: (String) -> String) {
+    val offered = fromGraph(graph, room.roomId, "shared-call-servers") { graph.callFor(room).spry?.offered() ?: emptyList() } ?: return
+    if (offered.isEmpty()) return
+    HorizontalDivider()
+    for (o in offered) {
+        val who = names(o.from)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("$who shares a call server here", fontWeight = FontWeight.SemiBold)
+                Text(when {
+                    !graph.asksAboutSharedCallServers && o.accepted -> "Calls on this phone can go through ${o.host}, because $who is this phone's parent or carer."
+                    !graph.asksAboutSharedCallServers -> "This phone does not use ${o.host}: only a parent or carer's call server is used here."
+                    o.accepted -> "Your calls here can go through ${o.host}. Whoever runs it can see this phone's internet address."
+                    else -> "If you use ${o.host}, your calls here can go through it, and whoever runs it can see this phone's internet address."
+                }, style = MaterialTheme.typography.bodySmall)
+            }
+            if (graph.asksAboutSharedCallServers)
+                androidx.compose.material3.Switch(o.accepted, { use -> graph.setUseSharedCallServer(room.roomId, o.host, use) })
+        }
     }
 }

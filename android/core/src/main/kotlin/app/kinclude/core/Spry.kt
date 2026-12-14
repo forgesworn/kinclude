@@ -49,6 +49,7 @@ interface SpryHttp {
 class SpryException(val status: Int, message: String = SPRY_HINT) : Exception(message)
 
 const val SPRY_HINT = "Your call server could not be reached. Check the pairing and try again."
+const val SPRY_DROPPED = "Your call server no longer knows this phone. Unpair, then pair again with a new link."
 const val SPRY_SHARED_UNAVAILABLE = "The call server shared in this room is not available right now."
 private val CODE = Regex("^[A-Za-z0-9_-]{43}$")
 private val KEY = Regex("^[0-9a-f]{64}$")
@@ -200,8 +201,12 @@ class SpryClient(private val http: SpryHttp, private val now: () -> Long = { Sys
         if (answer.flag("removed") != true) throw SpryException(0, "The node's answer was not understood.")
     }
 
+    /** Have the node forget this pairing, and every grant made with it. A node
+     *  that no longer holds the pairing (403) has nothing left to remove. Throws
+     *  when the node did not confirm: the pairing may still stand there. */
     suspend fun unpair(pair: SpryPairing) {
-        request(pair.endpoint, "/v1/pairings/remove-self", buildJsonObject { put("id", pair.id) }, pair.secretKey.hexToBytes())
+        try { request(pair.endpoint, "/v1/pairings/remove-self", buildJsonObject { put("id", pair.id) }, pair.secretKey.hexToBytes()) }
+        catch (e: SpryException) { if (e.status != 403) throw e }
     }
 
     private fun keys(list: List<String>, most: Int): List<String> = list.distinct().also { require(it.size <= most && it.all(KEY::matches)) }
@@ -353,13 +358,34 @@ class SpryVoucher(private val selfDevice: String, private val ownKey: String, pr
 /** The public half of a room device's Spry key, as a roster entry carries it. */
 fun spryPublicKey(deviceSk: ByteArray): String = SpryKey.publicKeyHex(deviceSk)
 
+/** A call server another member offers in a room: whose it is, and where. */
+data class SharedCallServer(val from: String, val host: String, val accepted: Boolean)
+
+/**
+ * Whether a child's phone may use a call server shared in a room. Whoever
+ * runs that server sees the phone's internet address, so somebody has to
+ * decide. This is an open design choice, not a settled rule: the app passes
+ * the one it ships with to [RoomSpry]'s `accepts`.
+ *
+ * - [GUARDIAN_ONLY]: only a server one of the child's own guardians shares,
+ *   and that one without asking. The guardian's sharing it is their say.
+ * - [NEVER]: a child's phone never uses a shared server.
+ * - [ASK_CHILD]: the child is asked, as an adult is.
+ */
+enum class ChildSharedServerRule { GUARDIAN_ONLY, NEVER, ASK_CHILD }
+
 /**
  * One room's call server: KithMoot's `SpryRoomAccess`, cut to what Kinclude
  * needs. A paired phone holds its own grant in the room and registers its own
  * key, so its calls use its own server everywhere. It shares that server (puts
  * the offer in the room and registers the other members' keys) only in a room
- * it made, or where its person chose to. Every phone uses an offer another
- * member shared, and vouches for devices that arrive after it.
+ * it made, or where its person chose to.
+ *
+ * A server another member shares is used only once [accepts] says this
+ * phone's person agreed to that host from that member: its owner sees this
+ * phone's internet address, on every login and as the relay. An offer not
+ * agreed to is kept for the screen to ask about and is never contacted. A
+ * second member's offer does not displace the one in use.
  *
  * Logins are fetched only for a call: [prepare] before one, [renew] during
  * one. Nothing here polls while no call is on.
@@ -377,6 +403,10 @@ class RoomSpry(
     private val removed: () -> Set<String>,
     private val publishOffer: suspend (SpryOffer) -> Unit,
     private val now: () -> Long = { System.currentTimeMillis() / 1000 },
+    /** Whether this phone's person agreed to use the server at `host` that `from` shares here. */
+    private val accepts: (host: String, from: String) -> Boolean,
+    /** The node no longer knows this phone's pairing. */
+    private val onDropped: () -> Unit = {},
 ) {
     private val key = roomSpryKey(deviceSk)
     val publicKey: String = spryPublicKey(deviceSk)
@@ -384,7 +414,10 @@ class RoomSpry(
     private val voucher = SpryVoucher(device, publicKey, now)
     private val lock = kotlinx.coroutines.sync.Mutex()
     private var own: SpryOffer? = null
-    private var shared: SpryOffer? = null
+    /** The newest offer from each member, in the order they first offered. */
+    private val offers = LinkedHashMap<String, SpryOffer>()
+    /** Whose offer this phone last used, so another member's cannot displace it. */
+    @Volatile private var using: String? = null
     private val withdrawn = HashSet<String>()
     private val logins = LinkedHashMap<String, SpryLogin>()
     /** What the last request that failed said, for the call screen. */
@@ -392,15 +425,34 @@ class RoomSpry(
 
     fun sharing(): Boolean = pairing() != null && (madeHere || chosen())
 
-    /** An offer the room's descriptors carry, from another member. */
-    fun onSharedOffer(offer: SpryOffer) {
-        if (offer.token in withdrawn || runCatching { spryHttpsEndpoint(offer.endpoint) }.isFailure) return
+    /** An offer the room's descriptors carry, from another member, [from]. Kept; used only if agreed to. */
+    fun onSharedOffer(offer: SpryOffer, from: String) {
+        if (from == participant || offer.token in withdrawn || runCatching { spryHttpsEndpoint(offer.endpoint) }.isFailure) return
         if (own?.token == offer.token) return
-        shared = offer
+        synchronized(offers) { offers[from] = offer }
     }
 
-    /** Whether any server could carry a call here: this phone's own, or one shared. */
-    fun available(): Boolean = pairing() != null || shared?.let { it.expiresAt > now() } == true
+    private fun host(offer: SpryOffer): String = java.net.URI(offer.endpoint).host
+
+    private fun live(): List<Pair<String, SpryOffer>> = synchronized(offers) {
+        val gone = removed(); val t = now()
+        offers.entries.removeAll { it.key in gone || it.value.expiresAt <= t }
+        offers.entries.filter { it.value.token !in withdrawn }.map { it.key to it.value }
+    }
+
+    /** The servers other members offer here, for the screen to ask about. */
+    fun offered(): List<SharedCallServer> = live().map { (from, o) -> SharedCallServer(from, host(o), accepts(host(o), from)) }
+
+    /** The one shared offer this phone uses: the one already in use while it stands, else the first agreed to. */
+    private fun shared(): SpryOffer? {
+        val agreed = live().filter { (from, o) -> accepts(host(o), from) }
+        val pick = agreed.firstOrNull { it.first == using } ?: agreed.firstOrNull()
+        using = pick?.first
+        return pick?.second
+    }
+
+    /** Whether any server could carry a call here: this phone's own, or one shared and agreed to. */
+    fun available(): Boolean = pairing() != null || shared() != null
 
     /** Make sure this phone's own grant is current, registered and, where it
      *  shares, published. Called when the room opens and its roster changes. */
@@ -410,9 +462,16 @@ class RoomSpry(
         val pair = pairing() ?: run { own = null; return }
         if (own?.endpoint != pair.endpoint) { own = null; registrar.reset() }
         if ((own?.expiresAt ?: 0) - now() < SPRY_REGRANT_SECONDS) {
-            own = try { client.grant(pair, roomId) } catch (e: SpryException) { problem = e.message; null }
+            own = try { client.grant(pair, roomId) } catch (e: SpryException) {
+                // 403 is the node's answer here to a pairing it does not hold: it was removed there.
+                if (e.status == 403) { problem = SPRY_DROPPED; onDropped() } else problem = e.message
+                null
+            }
         }
         val mine = own ?: return
+        // A grant renewed in place can come back with a token withdrawn earlier: it is this phone's own again.
+        withdrawn -= mine.token
+        val shared = shared()
         runCatching { registrar.register(mine.token, roster(), removed(), sharing()) { c, r -> client.registerDevices(pair, mine, c, r) } }
         if (sharing()) runCatching { publishOffer(mine) }
         for (v in voucher.due(listOf(shared), mine.token, roster())) runCatching { client.vouch(v.offer, key, listOf(v.key)) }
@@ -420,6 +479,7 @@ class RoomSpry(
 
     /** The call servers for a call starting now, or empty when none answers. */
     suspend fun prepare(): List<IceServer> = lock.withLock {
+        problem = null
         if (pairing() != null) maintainLocked()
         refreshLogins()
         best()
@@ -428,6 +488,7 @@ class RoomSpry(
     /** During a call: new servers when a login was renewed, else null. */
     suspend fun renew(): List<IceServer>? = lock.withLock {
         val before = best()
+        problem = null
         refreshLogins()
         best().takeIf { it != before && it.isNotEmpty() }
     }
@@ -435,7 +496,7 @@ class RoomSpry(
     private suspend fun refreshLogins() {
         val t = now()
         logins.entries.removeAll { it.value.expiresAt <= t }
-        problem = null
+        val shared = shared()
         for (offer in listOfNotNull(own, shared).distinctBy { it.token }) {
             if (offer.expiresAt <= t || offer.token in withdrawn) continue
             val id = offer.endpoint + ":" + offer.token
@@ -456,25 +517,28 @@ class RoomSpry(
 
     /** This phone's own server first, then the shared one. */
     private fun best(): List<IceServer> {
-        val order = listOfNotNull(own, shared).map { it.endpoint + ":" + it.token }
-        return (order.firstNotNullOfOrNull { logins[it] } ?: logins.values.firstOrNull())?.iceServers() ?: emptyList()
+        val order = listOfNotNull(own, shared()).map { it.endpoint + ":" + it.token }
+        return order.firstNotNullOfOrNull { logins[it] }?.iceServers() ?: emptyList()
     }
 
     /** Stop sharing here: the grant is dropped at the node, so access already
      *  handed out ends within five minutes, and a fresh one, never published,
-     *  carries this phone's own calls. */
+     *  carries this phone's own calls. Throws, and changes nothing, when the
+     *  node did not confirm: the others still have access, and the caller
+     *  must say so instead of reporting it done. */
     suspend fun stopSharing() = lock.withLock {
         val pair = pairing() ?: return@withLock
         val mine = own ?: return@withLock
+        client.removeGrant(pair, mine)
         withdrawn += mine.token
         own = null; registrar.reset()
-        runCatching { client.removeGrant(pair, mine) }
     }
 
-    /** Leaving the room: drop this phone's grant for it. */
-    suspend fun leave() = lock.withLock {
+    /** Leaving the room: drop this phone's grant for it. False when there was
+     *  one and the node did not confirm it gone: it then stands until it expires. */
+    suspend fun leave(): Boolean = lock.withLock {
         val pair = pairing(); val mine = own
-        if (pair != null && mine != null) runCatching { client.removeGrant(pair, mine) }
         own = null
+        if (pair == null || mine == null) true else runCatching { client.removeGrant(pair, mine) }.isSuccess
     }
 }

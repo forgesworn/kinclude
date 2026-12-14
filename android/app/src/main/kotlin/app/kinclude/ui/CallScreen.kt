@@ -100,6 +100,10 @@ fun CallScreen(graph: AppGraph, roomId: String, back: () -> Unit) {
                 items(tiles, key = { it.key }) { t -> VideoTile(graph.calls.eglBase, t.video, t.name, Modifier.fillMaxWidth().aspectRatio(if (tiles.size <= 1) 0.6f else 0.75f)) }
             }
         }
+        call.notice?.let { said ->
+            Text(said, Modifier.align(Alignment.TopCenter).safeDrawingPadding().padding(horizontal = 16.dp, vertical = 12.dp)
+                .clip(RoundedCornerShape(12.dp)).background(Brand.Card).padding(12.dp), color = Color.White, style = MaterialTheme.typography.bodySmall)
+        }
         // Your own camera, small, in the corner, as every call app does.
         if (call.video && !call.cameraOff) {
             val local = graph.calls.current?.video

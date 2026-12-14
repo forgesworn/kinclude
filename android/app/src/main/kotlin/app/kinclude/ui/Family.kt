@@ -340,10 +340,27 @@ private fun CallServerPairing(graph: AppGraph) {
     var link by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     var problem by remember { mutableStateOf<String?>(null) }
+    var stuck by remember { mutableStateOf(false) }
     if (pair != null) {
-        Text("Paired with ${java.net.URI(pair.endpoint).host}. Calls in rooms you made go through it, for everyone in them. In other rooms it carries your own calls, and you can share it from the room's people list.",
+        val host = java.net.URI(pair.endpoint).host
+        if (graph.spryDropped) Text("$host no longer knows this phone, so calls do not go through it. Unpair, then pair again with a new link from the node.",
+            color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+        else Text("Paired with $host. Calls in rooms you made go through it, for everyone in them. In other rooms it carries your own calls, and you can share it from the room's people list.",
             style = MaterialTheme.typography.bodySmall)
-        OutlinedButton({ busy = true; scope.launch { graph.unpairCallServer(); busy = false } }, enabled = !busy) { Text("Unpair") }
+        OutlinedButton({
+            busy = true; problem = null
+            scope.launch {
+                try { graph.unpairCallServer(); stuck = false }
+                catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                catch (e: Exception) { stuck = true; problem = "$host did not confirm, so this phone is still paired and its access still stands. Try again when the node can be reached." }
+                busy = false
+            }
+        }, enabled = !busy) { Text("Unpair") }
+        if (stuck) {
+            Text("If the node is gone for good you can remove the pairing from this phone only. The node keeps it, counted against its 16 pairings, until its owner removes it there.",
+                style = MaterialTheme.typography.bodySmall)
+            TextButton({ busy = true; scope.launch { graph.unpairCallServer(anyway = true); stuck = false; problem = null; busy = false } }, enabled = !busy) { Text("Remove from this phone only") }
+        }
     } else {
         OutlinedTextField(link, { link = it; problem = null }, Modifier.fillMaxWidth(), label = { Text("Pairing link from your node") },
             textStyle = MaterialTheme.typography.bodySmall, keyboardOptions = Addresses, singleLine = true)
@@ -352,7 +369,7 @@ private fun CallServerPairing(graph: AppGraph) {
             scope.launch {
                 problem = try { graph.pairCallServer(link); link = ""; null }
                     catch (e: IllegalArgumentException) { e.message }
-                    catch (e: app.kinclude.core.SpryException) { if (e.status == 403) "That link has been used or has expired. Make a new one on your node." else e.message }
+                    catch (e: app.kinclude.core.SpryException) { if (e.status == 401 || e.status == 403) "That link has been used or has expired, or the node has all 16 of its pairings. Make a new link on your node." else e.message }
                 busy = false
             }
         }, enabled = !busy && link.isNotBlank()) { Text("Pair") }

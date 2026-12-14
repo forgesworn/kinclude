@@ -143,6 +143,9 @@ fun ringFromBells(bells: List<CallBell>, me: String, now: Long, participantOf: (
 
 data class IceServer(val urls: String, val username: String? = null, val credential: String? = null)
 
+/** A call that could not be started, in words for the person. */
+class CallException(message: String) : Exception(message)
+
 /** One peer connection, as the call needs it. The app wraps WebRTC's
  *  callback API in these suspend functions. */
 interface PeerConnectionPort {
@@ -241,6 +244,10 @@ class RoomCall(
     @Volatile var ended: String? = null
     /** A family's call server for this room, when this phone has one or a member shared one. */
     @Volatile var spry: RoomSpry? = null
+    /** "Always relay calls": a call then needs a server that relays, and is not started without one. */
+    @Volatile var relayOnly: () -> Boolean = { false }
+    /** What the call's screen should say about how this call is carried, when it is not as the person set it up. */
+    @Volatile var notice: String? = null; private set
     private var local: LocalMedia? = null
     private var since = 0L
     private val typed: List<IceServer> = iceServers
@@ -341,7 +348,7 @@ class RoomCall(
         if (ev.pubkey == c.device) return
         val d = decodeSpryDescriptor(ev, e, c.roomId, c.now(), null) ?: return
         if (!c.admits(d.participant)) return
-        spry?.onSharedOffer(d.offer)
+        spry?.onSharedOffer(d.offer, d.participant)
     }
 
     /** Put this phone's call server in the room, for the others to use. */
@@ -391,6 +398,12 @@ class RoomCall(
             // A call server another member shared arrives in the room's descriptors: give it a moment.
             spry?.let { s -> val until = System.currentTimeMillis() + lookMs; while (!s.available() && System.currentTimeMillis() < until) delay(100) }
             iceServers = typed + (spry?.let { runCatching { it.prepare() }.getOrDefault(emptyList()) } ?: emptyList())
+            // A call server that should have carried this call and did not answer is said, not hidden.
+            val relays = iceServers.any { it.urls.startsWith("turn:") || it.urls.startsWith("turns:") }
+            val trouble = spry?.problem
+            if (relayOnly() && !relays) throw CallException(
+                (trouble ?: "This phone has no call server that can relay a call.") + " \"Always relay calls\" is on, so the call was not started.")
+            notice = if (!relays && trouble != null) "$trouble This call goes directly between the phones, so each can see the other's internet address." else null
             local = env.startLocal(withVideo)
             video = withVideo
             // A roster only just held has not heard anyone yet: give it a moment.

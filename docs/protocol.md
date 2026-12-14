@@ -368,6 +368,20 @@ Credentials are fetched only for a call, renewed when 90 seconds remain,
 and only from the host that granted them; the address must be public HTTPS.
 Leaving or unpairing removes the grant and the pairing.
 
+Whoever runs a call server sees the internet address of every phone that
+uses it: on each login, and as the relay. So a server another member shares
+is **used only once this phone's person has agreed**, for that room and
+that host; until then its offer is listed and the host is never contacted.
+A later offer from another member does not displace the one in use, and a
+removed member's offer goes with them. A child's phone is not asked: as
+built it uses only a server one of its own guardians shares. That rule is
+an open design choice (`ChildSharedServerRule`), not a settled one.
+
+Nothing about a call server is reported as done until the node confirms it:
+sharing stays on, and a phone stays paired with its key kept, when the node
+did not confirm the removal. A node that answers a grant request with 403
+no longer holds the pairing, and the phone says so.
+
 **Rules**, each a test in `test/call.test.ts` and `CallTest.kt`:
 
 1. **Joining is said first.** A device publishes a `call` join message in
