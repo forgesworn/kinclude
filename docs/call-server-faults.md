@@ -70,9 +70,8 @@ Code: `core/.../Spry.kt` (`RoomSpry.onSharedOffer`, `live`, `shared`,
 (`mayUseCallServer`, `setUseCallServer`); `app/.../ui/Chat.kt`
 (`SharedCallServers`, in the room's people list).
 
-**A child's phone: the KithMoot maintainer's view of 14 December 2026; the owner, asked the
-same day, said to go with a clear line of direction, and this is being
-built as the working rule. Not yet a decision with both names.** His rule: a guardian's own server without asking; any
+**A child's phone: the KithMoot maintainer's view of 14 December 2026, built here as the
+working rule. Not yet a decision with both names on it.** His rule: a guardian's own server without asking; any
 other member's only after a guardian approves that host, sent privately to
 the child's phone; the child can always stop using or sharing, but cannot
 pair a node or start sharing; at *Nearly grown* the child decides like an
@@ -343,20 +342,20 @@ Read from the code, not measured.
 
 All on one machine, with JDK 21.
 
-- `./gradlew :core:test :net:test :app:compileDebugKotlin` at `866768c`:
-  85 tests, 5 skipped (they need a live relay or a KithMoot build). 84
-  passed and one failed, in two full runs:
-  `Nip46Test.anApprovalPageIsHandedOnAndTheRequestWaitsForTheRealAnswer`,
-  the timing test that also failed once in CI on `main`. This branch does
-  not touch it; it passed in every earlier full run here, and passed when
-  run with `SpryTest` on their own straight after. The machine was under
-  load (load average about 9). Read as the known flaky test, not proved.
-- After that commit, only the affected suites were run, because memory on
-  the machine was short: `SpryTest` (20) and `CallTest` (15), all passed;
-  `RealSpryNodeTest` (1), passed against the real node. **The full suite
-  has not been run at the head of the branch.**
-- The app compiled at `866768c`; not compiled again since (the later
-  changes are in `core` and in tests).
+- **At `3485259`, the full run:** `./gradlew :core:test :net:test
+  :app:compileDebugKotlin`, no flags, with `KINCLUDE_SPRY_NODE` and
+  `KINCLUDE_SPRY_RELAY` set so the real-node test ran in it. 87 tests: 82
+  passed, none failed, 5 skipped. The app compiled. The five skipped are
+  the same as on `main`: `KithMootCallWireTest` (1) and
+  `KithMootInteropTest` (3) need a KithMoot build, and
+  `PairingOverSocketsTest` (1) needs a live relay named.
+- **Earlier, at `866768c`:** two full runs each had one failure,
+  `Nip46Test.anApprovalPageIsHandedOnAndTheRequestWaitsForTheRealAnswer`
+  ("Your signer did not answer"), the timing test that also failed once in
+  CI on `main`. This branch does not touch it. It passed in every other
+  full run, including the one above; the machine's load average was about
+  9 when it failed and about 3.5 when it passed. Read as flaky under load,
+  not proved.
 - A test build (package `app.kinclude.callfix`, version 0.2.5) was made at
   `24476f6` and not installed. It is stale and must be rebuilt before any
   phone test.

@@ -424,9 +424,8 @@ fun knownAdult(identitySaysChild: Boolean?, householdSaysChild: Boolean?): Boole
  * - A child's phone: only a server one of its own guardians runs, without
  *   asking, whatever "Always relay calls" says and whatever was consented to.
  *   Anyone else's would need a guardian's approval of that host, which does
- *   not exist yet, so it is refused. The KithMoot maintainer's view of 14 December 2026; the
- *   owner, asked the same day, said to go with a clear line of direction, and
- *   this is built as the working rule. Not yet a decision with both names.
+ *   not exist yet, so it is refused. The KithMoot maintainer's view of 14 December 2026, built
+ *   here as the working rule. Not yet a decision with both names on it.
  */
 fun mayUseCallServer(who: CallServerChooser, host: String?): Boolean {
     if (host != null && host in who.declined) return false
