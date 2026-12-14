@@ -205,9 +205,26 @@ all three). The fake (`FakeSpry` in `SpryTest.kt`) now answers as the real
 node's code does: 401 for a link, 403 "no longer paired" for a grant, 403
 for removing a pairing it does not hold, and the limit of 16.
 
-**Not done:** a run against a real node. Everything above is against the
-fake. Until that run, read "tested" as "the logic holds against a fake
-written from the node's source".
+**A run against the real node, on this machine.**
+`RealSpryNodeTest` (in `android/net`) starts the real `spry-node` and its
+relay `spry-turn`, built from forgesworn/spry-turn at `b026973`, on
+loopback, and drives Kinclude's client at it through Kinclude's own
+`SpryHttpClient`. It passed. It covers: a link claimed, and 401 for the
+same link again; a room grant, both phones' keys registered and sealed, the
+offer published, a login; a member who never paired refused until the phone
+may use the maker's server, then given a login; a key nobody registered
+refused; stop sharing with the node away (not confirmed) and then there
+(confirmed), with the phone's own server working after both; unpair refused
+while the node is away; the owner removing the pairing at the node, the
+phone told it was dropped (403) and able to unpair; a second phone pairing
+and unpairing itself, the node's count back to nought.
+
+**What that run is not.** No TLS and no DNS: the node is told it is
+`https://node.example.org` and each request is handed to its loopback port,
+as a reverse proxy would. No phone. No call: logins were issued, and no
+media was relayed through them. No screen. It is skipped unless
+`KINCLUDE_SPRY_NODE` and `KINCLUDE_SPRY_RELAY` name the two programs, so it
+does not run in CI as it stands.
 
 ## Smaller points
 
@@ -223,6 +240,52 @@ written from the node's source".
 - **Flaky tests on `main`:** `Nip46Test.anApprovalPageIsHandedOn…` and
   `CallTest.anOpenRoomConnectsSilently…` each failed once in CI and pass
   here. Not looked at.
+
+## Against the shared-library plan
+
+KithMoot's maintainer's plan (kithmoot-private, `docs/plans/2026-12-14-shared-call-server-libraries.md`,
+`58c5bd1`) lists what should happen now, before any code moves.
+
+| Stage 0 item | In this branch? |
+|---|---|
+| The four reported problems, behaving as KithMoot does | Yes; the table above says where it follows KithMoot and where it does not |
+| One run against a real node | Yes for the protocol, on this machine; not on a phone, not over TLS, no media |
+| From kinclude#2: join errors shown | Yes (`rememberCall`), written independently |
+| From kinclude#2: relay-only failing with a message | Yes (`RoomCall.join`, `CallException`), tested |
+| From kinclude#2: credentials kept out of logs | Nothing logs a credential on `main` or here; `IceServer` is still a data class that would print one. Not changed |
+| From kinclude#3: the backup fix | Yes (`Backup.kt`, `AppGraph.restore`), written independently |
+| kithmoot-android submodule brought up to date | **No.** A separate change: see below |
+
+**The submodule.** Kinclude pins kithmoot-android at `bc1520cd`. Against the
+copy of its `main` on this machine (`83733c1d`) that is 181 commits behind;
+`protocol/` differs in 10 files (689 lines added, 7 removed), none of them
+the Spry files, with small changes to `CallBell.kt`, `Room.kt` and
+`Roster.kt` that Kinclude uses. It has not been tried. It belongs in its
+own change, since it can break things this branch does not touch.
+
+**The plan's "to verify" items about Kinclude,** read, and the second now
+fixed:
+
+- *Kinclude keeps `:443` in node addresses while offers drop it.* True:
+  `spryHttpsEndpoint` keeps whatever port the address names, 443 included.
+  **Not changed here.** A stored pairing's address is compared with a
+  grant's, so normalising it is a change to what is stored; left for the
+  library, which the plan says will normalise addresses.
+- *A request timeout may surface as a cancellation instead of a failure.*
+  True: `SpryHttpClient` wraps each request in `withTimeout`, whose timeout
+  is a `CancellationException`, and `SpryClient.request` passed those on.
+  **Fixed here**, since it is a silent failure: a timeout is now a
+  `SpryException` (`aRequestThatTimesOutIsAFailureNotACancellation`).
+
+**What the library will give Kinclude that this branch does not:**
+public-only DNS (Kinclude checks the shape of a host name, never what it
+resolves to); normalised node addresses; typed errors (`SpryException`
+carries only a status and a sentence).
+
+**One reason from the plan worth keeping with the child rule:** a guardian's
+approval of a host travels privately "because a hostname shows which node a
+family uses". Whether a child at *Nearly grown* decides like an adult is
+listed there as still open.
 
 ## Questions for KithMoot's maintainer
 
@@ -278,13 +341,24 @@ Read from the code, not measured.
 
 ## What was run
 
-`./gradlew :core:test :net:test :app:compileDebugKotlin` with JDK 21: 85
-tests, 5 skipped (they need a live relay or a KithMoot build). At the last
-commit, 84 passed and one failed in two full runs:
-`Nip46Test.anApprovalPageIsHandedOnAndTheRequestWaitsForTheRealAnswer`,
-the timing test that also failed once in CI on `main`. It is not touched by
-this branch, passed in every earlier run here, and passed when run with
-`SpryTest` on their own straight after; the machine was under load
-(load average about 9). The app compiles. No real node and no phone was used. A test build
-(package `app.kinclude.callfix`, version 0.2.5) is made from the head of
-the branch for the phone test, and has not been installed.
+All on one machine, with JDK 21.
+
+- `./gradlew :core:test :net:test :app:compileDebugKotlin` at `866768c`:
+  85 tests, 5 skipped (they need a live relay or a KithMoot build). 84
+  passed and one failed, in two full runs:
+  `Nip46Test.anApprovalPageIsHandedOnAndTheRequestWaitsForTheRealAnswer`,
+  the timing test that also failed once in CI on `main`. This branch does
+  not touch it; it passed in every earlier full run here, and passed when
+  run with `SpryTest` on their own straight after. The machine was under
+  load (load average about 9). Read as the known flaky test, not proved.
+- After that commit, only the affected suites were run, because memory on
+  the machine was short: `SpryTest` (20) and `CallTest` (15), all passed;
+  `RealSpryNodeTest` (1), passed against the real node. **The full suite
+  has not been run at the head of the branch.**
+- The app compiled at `866768c`; not compiled again since (the later
+  changes are in `core` and in tests).
+- A test build (package `app.kinclude.callfix`, version 0.2.5) was made at
+  `24476f6` and not installed. It is stale and must be rebuilt before any
+  phone test.
+
+No phone was used and no screen was opened.

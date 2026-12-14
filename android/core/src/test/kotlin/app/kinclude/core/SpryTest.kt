@@ -145,6 +145,15 @@ class SpryTest {
         try { client.pair(SpryPairLink.parse(link, node.clock)); fail() } catch (e: SpryException) { assertEquals(401, e.status) }
     }
 
+    @Test fun aRequestThatTimesOutIsAFailureNotACancellation() = runBlocking {
+        val slow = SpryClient(object : SpryHttp {
+            override suspend fun post(url: String, body: ByteArray, authorization: String): Pair<Int, String> =
+                kotlinx.coroutines.withTimeout(20) { kotlinx.coroutines.delay(5_000); 200 to "{}" }
+        }) { node.clock }
+        try { slow.pair(SpryPairLink.parse(node.pairingLink(), node.clock)); fail() }
+        catch (e: SpryException) { assertEquals(0, e.status) }
+    }
+
     @Test fun anExpiredOrForeignLinkIsRefusedBeforeAnyRequest() {
         val link = node.pairingLink()
         try { SpryPairLink.parse(link, node.clock + 400); fail() } catch (_: IllegalArgumentException) {}

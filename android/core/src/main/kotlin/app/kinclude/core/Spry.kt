@@ -138,6 +138,9 @@ class SpryClient(private val http: SpryHttp, private val now: () -> Long = { Sys
         val bytes = body.toString().toByteArray(Charsets.UTF_8)
         require(bytes.size <= 8192)
         val (status, text) = try { http.post(origin + path, bytes, authorization(origin + path, bytes, key)) }
+            // A request that ran out of time is a failure to say, not a cancellation: a timeout raised by
+            // withTimeout is a CancellationException, and passed on as one it would quietly end whatever asked.
+            catch (_: kotlinx.coroutines.TimeoutCancellationException) { throw SpryException(0) }
             catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (_: Exception) { throw SpryException(0) }
         if (status !in 200..299) throw SpryException(if (status in 400..599) status else 0)
         return runCatching { require(text.length <= 8192); Json.parseToJsonElement(text).jsonObject }.getOrElse { throw SpryException(0) }
