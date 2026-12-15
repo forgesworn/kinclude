@@ -366,7 +366,57 @@ registers the others' `spryKey`s, at most two per person, sealing the grant
 once everyone present has one. Every request is NIP-98 (kind 27235).
 Credentials are fetched only for a call, renewed when 90 seconds remain,
 and only from the host that granted them; the address must be public HTTPS.
-Leaving or unpairing removes the grant and the pairing.
+Unpairing asks the node to drop the pairing, which drops every grant made
+with it; the phone keeps the pairing, and its key, until the node confirms.
+Leaving a room asks the node to drop that room's grant. The removal is
+written down on the phone before the node is asked, so a leave cancelled
+or cut short still owes it, and the phone asks for no grant in that room
+again until it is settled; it is asked again at every start and before any
+new grant. A phone that was never handed a grant in a room asks the node
+nothing when it leaves it or stops sharing there.
+
+Whoever runs a call server sees the internet address of every phone that
+uses it: on each login, and as the relay. The member a shared server is
+named for is the one person whose devices publish the offer unmarked (a
+copy marked `relayed` names nobody; the newest descriptor from each device
+counts); when more than one person publishes it unmarked, nobody is
+named, as in KithMoot. That is not necessarily whoever runs it, who may be
+outside the call and the room, and sees the phone's address all the same.
+An adult's phone uses another member's server, or one nobody can be named
+for, only after a one-time choice naming that member or that address, kept
+on the phone, whatever "Always relay calls" says, in family rooms and
+KithMoot rooms alike. A child's phone uses only a server one of its own
+guardians alone publishes unmarked, by the signed family links, without
+asking; nothing else, and none nobody can be named for. There is no
+tie-break for a guardian: a guardian's own offer cannot be told from
+their client's unmarked copy of another member's, so naming the guardian
+could put a child on a server no guardian runs, with nobody asked. The
+cost is that a child's phone loses a guardian's server while an older
+client republishes it unmarked. It never pairs with a server of
+its own (one paired before is kept only to be removed), and of typed
+servers it keeps only `stun:` lines. An offer the phone may not use is
+never contacted, and a later offer does not displace the one in use while
+its logins work; when one fails, the newest other offer the phone may use
+is tried within the same call. Each renewal can try a recovered server again.
+When
+"Always relay calls" is off, the call screen says the call can go directly
+between the phones. A backup keeps "Always relay calls" and the servers the
+person stopped using.
+
+Leaving closes calls for that room on this phone for the rest of the run.
+Even when the room creator is offline and the chat is still readable,
+a screen left open cannot start or join a call or renew a login.
+
+Stopping sharing takes effect on the phone at once. Both Stop and Leave
+save the outstanding removal to disk before contacting the node. If the
+write fails, the phone holds the request back and shows a warning. If the
+node does not confirm, others may keep access until the grant runs out.
+The phone retries the removal before asking for another grant in that room.
+This matters because the node renews a room's grant in place, with the others'
+keys still on it, so asking for a fresh one first would give their access
+another 30 days. A phone stays paired, key kept, when the
+node did not confirm its removal. A node that answers a grant request with
+403 no longer holds the pairing, and the phone says so.
 
 **Rules**, each a test in `test/call.test.ts` and `CallTest.kt`:
 

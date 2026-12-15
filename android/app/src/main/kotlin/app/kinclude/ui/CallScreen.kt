@@ -63,7 +63,9 @@ fun CallScreen(graph: AppGraph, roomId: String, back: () -> Unit) {
     val household by graph.household.collectAsStateWithLifecycle()
     val h = household ?: return
     val room: app.kinclude.core.CallRoom = h.rooms[roomId] ?: h.kithmoot[roomId] ?: run { back(); return }
-    val call = remember(roomId) { graph.callFor(room) }
+    val left by graph.roomsLeft.collectAsStateWithLifecycle()
+    if (roomId in left) { back(); return }
+    val call = graph.callFor(room) ?: run { back(); return }
     val scope = rememberCoroutineScope()
     val state = fromGraph(graph, roomId) {
         val views = h.views().values.toList()
@@ -99,6 +101,10 @@ fun CallScreen(graph: AppGraph, roomId: String, back: () -> Unit) {
                 verticalArrangement = Arrangement.spacedBy(8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 items(tiles, key = { it.key }) { t -> VideoTile(graph.calls.eglBase, t.video, t.name, Modifier.fillMaxWidth().aspectRatio(if (tiles.size <= 1) 0.6f else 0.75f)) }
             }
+        }
+        call.notice?.let { said ->
+            Text(said, Modifier.align(Alignment.TopCenter).safeDrawingPadding().padding(horizontal = 16.dp, vertical = 12.dp)
+                .clip(RoundedCornerShape(12.dp)).background(Brand.Card).padding(12.dp), color = Color.White, style = MaterialTheme.typography.bodySmall)
         }
         // Your own camera, small, in the corner, as every call app does.
         if (call.video && !call.cameraOff) {

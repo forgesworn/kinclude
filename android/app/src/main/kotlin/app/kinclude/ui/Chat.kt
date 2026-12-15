@@ -103,11 +103,12 @@ fun ChatScreen(graph: AppGraph, roomId: String, back: () -> Unit, call: () -> Un
         onPauseOrDispose { if (graph.notifier.visibleRoom == roomId) graph.notifier.visibleRoom = null }
     }
 
+    val left by graph.roomsLeft.collectAsStateWithLifecycle()
     val startCall = rememberCall(graph, room, onStarted = call)
     // While the room is on screen, with Kinclude in front, this phone is here, as a KithMoot phone sees it.
     androidx.lifecycle.compose.LifecycleResumeEffect(roomId) {
-        val release = graph.callFor(room).open()
-        onPauseOrDispose { release() }
+        val release = graph.callFor(room)?.open()
+        onPauseOrDispose { release?.invoke() }
     }
 
     Scaffold(
@@ -128,7 +129,7 @@ fun ChatScreen(graph: AppGraph, roomId: String, back: () -> Unit, call: () -> Un
                     if (v.reading) {
                         // Calls start only from a phone with its own call (TURN) server: without one too many
                         // never connect. Anyone can still join a call someone else started.
-                        if (graph.canStartCall(room)) {
+                        if (roomId !in left && graph.canStartCall(room)) {
                             IconButton({ startCall(true) }) { Icon(Icons.Filled.Videocam, "Video call") }
                             IconButton({ startCall(false) }) { Icon(Icons.Filled.Call, "Voice call") }
                         }
@@ -147,7 +148,7 @@ fun ChatScreen(graph: AppGraph, roomId: String, back: () -> Unit, call: () -> Un
             OversightLines(h, v, names) { people = true }
             // A call is on and this phone is not in it: say so where it can be joined. The roster shows
             // calls from either app; the room's history covers a phone that has not heard the roster yet.
-            if (v.reading) LiveCallCard(graph, room, names, startCall) {
+            if (v.reading && roomId !in left) LiveCallCard(graph, room, names, startCall) {
                 v.call?.takeIf { c -> c.on.none { it.participant == h.me } }?.let { c -> c.on.map { it.participant }.distinct() to c.on.any { it.video } }
             }
             v.stateProblem?.let { Notice("This room changed in a way this phone could not check: $it. It is showing the last state it could check.") }
@@ -351,10 +352,11 @@ private fun PeopleSheet(graph: AppGraph, h: Household, room: KincludeRoom, v: Ro
                         }, Modifier.fillMaxWidth()) { Text("Send ${p.name ?: names(p.invitee)} a KithMoot link") }
                     }
                 }
-                if (graph.spryPairing != null && !room.madeHere && v.reading) {
+                if (graph.callsAllowed(room.roomId) && graph.spryPairing != null && !room.madeHere && v.reading && (graph.choosesCallServers || graph.sharesCallServer(room.roomId))) {
                     HorizontalDivider()
                     ShareCallServer(graph, room)
                 }
+                if (v.reading) SharedCallServers(graph, room, names)
                 if (v.role == MemberRole.ADULT) {
                     HorizontalDivider()
                     Text("Invite", style = MaterialTheme.typography.titleSmall)
@@ -369,7 +371,7 @@ private fun PeopleSheet(graph: AppGraph, h: Household, room: KincludeRoom, v: Ro
                 }
                 if (v.creator != h.me && v.role != null && v.role != MemberRole.GUARDIAN) {
                     Spacer(Modifier.size(4.dp))
-                    TextButton({ scope.launch { room.remove(h.me); close() } }, colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) { Text("Leave this room") }
+                    TextButton({ scope.launch { if (graph.leaveRoom(room.roomId) { room.remove(h.me) }) close() } }, colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) { Text("Leave this room") }
                 }
             }
         },
@@ -382,14 +384,22 @@ private fun PeopleSheet(graph: AppGraph, h: Household, room: KincludeRoom, v: Ro
 fun rememberCall(graph: AppGraph, room: app.kinclude.core.CallRoom, onStarted: () -> Unit): (Boolean) -> Unit {
     val scope = rememberCoroutineScope()
     var wantVideo by remember { mutableStateOf(false) }
+    var problem by remember { mutableStateOf<String?>(null) }
     val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { granted ->
         if (granted[Manifest.permission.RECORD_AUDIO] == true) scope.launch {
-            val call = graph.callFor(room)
-            runCatching { call.join(wantVideo && granted[Manifest.permission.CAMERA] == true) }
-            onStarted()
+            val call = graph.callFor(room) ?: return@launch
+            // The call screen opens only for a call that was joined: a failure is said here instead.
+            try { call.join(wantVideo && granted[Manifest.permission.CAMERA] == true); onStarted() }
+            catch (e: kotlinx.coroutines.CancellationException) { throw e }
+            catch (e: Exception) { problem = e.message?.takeIf { e is app.kinclude.core.CallException || e is IllegalStateException } ?: "The call could not be joined. Try again." }
         }
     }
-    return { video ->
+    problem?.let { said ->
+        AlertDialog(onDismissRequest = { problem = null }, confirmButton = { TextButton({ problem = null }) { Text("OK") } },
+            title = { Text("The call did not start") }, text = { Text(said) })
+    }
+    return start@{ video ->
+        if (!graph.callsAllowed(room.roomId)) return@start
         wantVideo = video
         launcher.launch(if (video) arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.CAMERA) else arrayOf(Manifest.permission.RECORD_AUDIO))
     }
@@ -402,7 +412,7 @@ fun rememberCall(graph: AppGraph, room: app.kinclude.core.CallRoom, onStarted: (
 internal fun LiveCallCard(graph: AppGraph, room: app.kinclude.core.CallRoom, names: (String) -> String, startCall: (Boolean) -> Unit,
                           history: () -> Pair<List<String>, Boolean>? = { null }) {
     val live = fromGraph(graph, room.roomId, "live-call") {
-        val call = graph.callFor(room)
+        val call = graph.callFor(room) ?: return@fromGraph null
         if (call.status != app.kinclude.core.RoomCall.Status.IDLE) null
         else call.onCall().takeIf { it.isNotEmpty() }?.let { on -> on.map { it.participant }.distinct() to on.any { it.video } }
     }
@@ -415,12 +425,61 @@ internal fun LiveCallCard(graph: AppGraph, room: app.kinclude.core.CallRoom, nam
 internal fun ShareCallServer(graph: AppGraph, room: app.kinclude.core.CallRoom) {
     val scope = rememberCoroutineScope()
     var on by remember(room.roomId) { mutableStateOf(graph.sharesCallServer(room.roomId)) }
+    var busy by remember { mutableStateOf(false) }
+    var problem by remember { mutableStateOf<String?>(null) }
     Row(verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
             Text("Share my call server here", fontWeight = FontWeight.SemiBold)
-            Text("Everyone in this room can then call through it. Turning it off stops their access within five minutes.",
+            Text("Everyone in this room can then call through it. Turning it off ends their access within five minutes once your call server confirms it.",
                 style = MaterialTheme.typography.bodySmall)
+            problem?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
+                ?: fromGraph(graph, room.roomId, "removal-owed") { graph.callFor(room)?.spry?.removalOwed() == true }?.takeIf { it }?.let {
+                    Text(app.kinclude.core.SPRY_REMOVAL_OWED, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                }
         }
-        androidx.compose.material3.Switch(on, { next -> on = next; scope.launch { graph.setShareCallServer(room, next) } })
+        androidx.compose.material3.Switch(on, { next ->
+            busy = true; problem = null
+            scope.launch {
+                // Off is off on this phone at once; whether the others' access is ending is the node's to confirm.
+                val confirmed = try { graph.setShareCallServer(room, next) }
+                    catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                    catch (e: Exception) { false }
+                if (!confirmed) problem = "Sharing is off on this phone, but your call server did not confirm. The others may still be able to call through it until it does. Kinclude will ask it again."
+                on = graph.sharesCallServer(room.roomId); busy = false
+            }
+        }, enabled = !busy && (on || graph.choosesCallServers))
+    }
+}
+
+/**
+ * Call servers shared in this room. Whoever runs one sees this phone's
+ * internet address whenever a call here goes through it. The rule for using
+ * one is [AppGraph.mayUseCallServer]; this says what it decided, and lets the
+ * person choose where the choice is theirs.
+ */
+@Composable
+internal fun SharedCallServers(graph: AppGraph, room: app.kinclude.core.CallRoom, names: (String) -> String) {
+    if (!graph.callsAllowed(room.roomId)) return
+    val offered = fromGraph(graph, room.roomId, "shared-call-servers") { graph.callFor(room)?.spry?.offered() ?: emptyList() } ?: return
+    if (offered.isEmpty()) return
+    HorizontalDivider()
+    for (o in offered) {
+        val host = o.host
+        val who = host?.let(names)
+        // An adult chooses every server once, named or not; a child can only stop using a guardian's, and take that back.
+        val canChoose = graph.choosesCallServers || (host != null && graph.mayUseCallServerIfNotDeclined(host))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text(if (who != null) "A call server shared by $who" else "A call server is shared here", fontWeight = FontWeight.SemiBold)
+                Text(when {
+                    o.usable && who == null -> "Your calls here can go through ${o.where}. Nobody in the room can be named as sharing it, and whoever runs it can see this phone's internet address when they do."
+                    o.usable -> "Your calls here can go through ${o.where}. Whoever runs it can see this phone's internet address when they do."
+                    !canChoose -> "This phone does not use ${o.where}. A child's phone uses only a call server one of their parents or carers shares."
+                    who == null -> "If you use ${o.where}, your calls can go through it, here and wherever else it is shared. Nobody in the room can be named as sharing it, and whoever runs it can see this phone's internet address when they do."
+                    else -> "If you use ${o.where}, your calls can go through it, here and in other rooms, and whoever runs it can see this phone's internet address when they do."
+                }, style = MaterialTheme.typography.bodySmall)
+            }
+            if (canChoose) androidx.compose.material3.Switch(o.usable, { use -> graph.setUseCallServer(o.choice, use) })
+        }
     }
 }

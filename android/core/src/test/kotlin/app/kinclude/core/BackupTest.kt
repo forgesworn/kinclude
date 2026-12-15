@@ -32,6 +32,14 @@ class BackupTest {
         assertEquals(signed, Backup.open(Backup.seal(signed, "pass phrase".toCharArray(), fast), "pass phrase".toCharArray()))
     }
 
+    @Test fun alwaysRelayAndTheServersStoppedComeBack() {
+        val kept = mine.copy(relayOnly = true, stoppedCallServers = listOf("b".repeat(64), "@node.example.org"))
+        assertEquals(kept, Backup.open(Backup.seal(kept, "pass phrase".toCharArray(), fast), "pass phrase".toCharArray()))
+        val off = mine.copy(relayOnly = false, stoppedCallServers = emptyList())
+        assertEquals("off and none stopped are kept as such", off, Backup.open(Backup.seal(off, "pass phrase".toCharArray(), fast), "pass phrase".toCharArray()))
+        assertEquals("an older backup says nothing about them", null, Backup.open(Backup.seal(mine, "pass phrase".toCharArray(), fast), "pass phrase".toCharArray())!!.relayOnly)
+    }
+
     @Test fun theFileGivesNothingAway() {
         val file = Backup.seal(mine, "pass phrase".toCharArray(), fast)
         assertFalse(file.contains("a".repeat(16)))

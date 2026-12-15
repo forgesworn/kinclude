@@ -135,6 +135,46 @@ class CallTest {
         samCall.close(); dadCall.close(); h.close()
     }
 
+    @Test fun leavingBlocksNewAndRememberedCallsWithTheRoomCreatorOffline() = runBlocking {
+        val h = household(Tier.FIRST_MESSAGES)
+        val mum = call(h.mumRoom, FakeEnv("Mum"))
+        val calls = RoomCalls()
+        val id = h.samRoom.roomId
+        val env = FakeEnv("Sam")
+        val old = calls.getOrCreate(id) { call(h.samRoom, env) }!!
+        try {
+            mum.join(withVideo = false)
+            settle(h)
+            h.dadRoom.close() // nobody can publish the membership update yet
+            calls.leave(id)
+            h.samRoom.remove(h.sam.pk)
+            val view = h.samRoom.view()
+            assertTrue(view.reading && view.call != null)
+            assertTrue(!calls.allowed(id))
+            assertNull(calls.getOrCreate(id) { error("created another call") })
+            try { old.join(false); fail("joined after leaving") } catch (_: CallException) {}
+            assertTrue(env.asked.isEmpty())
+        } finally { old.close(); mum.close(); h.close() }
+    }
+
+    @Test fun alwaysRelayCallsRefusesACallWithNothingToRelayThrough() = runBlocking {
+        val h = household(Tier.FIRST_MESSAGES)
+        val env = FakeEnv("Sam")
+        // Only an address-lookup server typed in: with "Always relay calls" on, the call is not started.
+        val stunOnly = call(h.samRoom, env, listOf(IceServer("stun:stun.example:3478"))).also { it.relayOnly = { true } }
+        try { stunOnly.join(withVideo = false); org.junit.Assert.fail("joined with no relay") } catch (e: CallException) {
+            assertTrue(e.message!!.contains("Always relay calls"))
+        }
+        assertEquals(RoomCall.Status.IDLE, stunOnly.status)
+        assertTrue("the microphone was never opened", env.asked.isEmpty())
+        // With a relay typed in, the same setting lets it start.
+        val relayed = call(h.samRoom, FakeEnv("Sam"), listOf(IceServer("turn:node.example:3478", "1000:a", "x"))).also { it.relayOnly = { true } }
+        relayed.join(withVideo = false)
+        assertEquals(RoomCall.Status.ON, relayed.status)
+        assertEquals(null, relayed.notice)
+        relayed.leave()
+    }
+
     @Test fun aFreshCallServerLoginReachesALiveCallWithoutDroppingIt() = runBlocking {
         val h = household(Tier.FIRST_MESSAGES)
         val first = listOf(IceServer("turn:node.example:3478", "1000:a", "x"))

@@ -46,7 +46,9 @@ class AppGraph(private val context: Context) {
             delay(400)
             val h = _household.value ?: return@launch
             runCatching {
-                notifier.check(h, h.rooms.mapValues { it.value.view() }, { id -> roomCalls[id]?.status != null && roomCalls[id]?.status != RoomCall.Status.IDLE }, System.currentTimeMillis() / 1000)
+                notifier.check(h, h.rooms.mapValues { it.value.view() }, { id ->
+                    !roomCalls.allowed(id) || roomCalls[id]?.let { it.status != RoomCall.Status.IDLE } == true
+                }, System.currentTimeMillis() / 1000)
             }
         }
     }
@@ -100,35 +102,67 @@ class AppGraph(private val context: Context) {
             return pairingCache
         }
 
+    /** The node answered that it no longer holds this phone's pairing: said on the settings screen until the person unpairs. */
+    var spryDropped: Boolean
+        get() = prefs.getBoolean("spry.dropped", false)
+        private set(value) { prefs.edit().putBoolean("spry.dropped", value).apply() }
+
     /** Pair with a call server from the link its owner made. */
     suspend fun pairCallServer(link: String) {
+        // A child's phone reaches no server a guardian does not run: it does not pair with one.
+        check(!isChild) { "A child's phone does not pair with a call server. A parent or carer can share theirs in a room." }
         val pair = spry.pair(app.kinclude.core.SpryPairLink.parse(link, System.currentTimeMillis() / 1000))
         kotlinx.coroutines.withContext(Dispatchers.IO) { spryFile.write(pair.toJson().toString()) }
-        pairingCache = pair; pairingLoaded = true
-        roomCalls.values.forEach { c -> scope.launch { runCatching { c.spry?.maintain() } } }
+        pairingCache = pair; pairingLoaded = true; spryDropped = false
+        roomCalls.snapshot().values.forEach { c -> scope.launch { runCatching { c.spry?.maintain() } } }
         changed()
     }
 
-    /** Unpair: the node forgets this phone, and every room's grant goes with it. */
+    /**
+     * Unpair: the node forgets this phone, and every room's grant goes with it.
+     * As KithMoot does, the pairing is kept when the node cannot be reached: its
+     * key is the only thing that can ask the node to remove it, so this throws
+     * and the phone stays paired. One difference from KithMoot: a node that
+     * answers 403 no longer holds the pairing, and that counts as unpaired.
+     */
     suspend fun unpairCallServer() {
         val pair = spryPairing ?: return
-        roomCalls.values.forEach { c -> runCatching { c.spry?.leave() } }
-        runCatching { spry.unpair(pair) }
+        spry.unpair(pair)
+        // The node dropped every grant made with the pairing, so no removal is owed any more.
+        prefs.all.keys.filter { it.startsWith("spry.owed.") || it.startsWith("spry.left.") || it.startsWith("spry.held.") }.let { keys -> prefs.edit().apply { keys.forEach(::remove) }.apply() }
         kotlinx.coroutines.withContext(Dispatchers.IO) { spryFile.delete() }
-        pairingCache = null
+        pairingCache = null; spryDropped = false
+        // With the pairing gone, each room only puts down what it held: nothing more is asked of the node.
+        roomCalls.snapshot().values.forEach { c -> runCatching { c.spry?.unpaired() } }
         changed()
     }
     private val otherPools = java.util.concurrent.CopyOnWriteArrayList<RelayPool>()
     val calls by lazy { WebRtcCalls(context).also { it.relayOnly = relayOnly } }
 
     /** Whether this phone has a TURN server to carry its calls: without one, it does not offer to start them. */
-    val canStartCalls: Boolean get() = iceServers.any { it.startsWith("turn:") || it.startsWith("turns:") }
+    val canStartCalls: Boolean get() = callIceServers.any { it.startsWith("turn:") || it.startsWith("turns:") }
+
+    /** The typed servers calls use: on a child's phone, its `stun:` lines only, whatever was saved or restored. */
+    private val callIceServers: List<String>
+        get() = if (isChild) app.kinclude.core.childTypedServers(iceServers).first else iceServers
+
+    /**
+     * Save the typed call servers. On a child's phone only `stun:` lines are kept, and
+     * what was refused is said, returned here for the screen. Null when all was kept.
+     */
+    fun saveIceServers(lines: List<String>): String? {
+        if (!isChild) { iceServers = lines.map { it.trim() }.filter { it.isNotEmpty() }; return null }
+        val (kept, refused) = app.kinclude.core.childTypedServers(lines)
+        iceServers = kept
+        return if (refused.isEmpty()) null else
+            "Not saved: ${refused.joinToString(", ") { it.substringBefore(' ') }}. On a child's phone only stun: lines are kept. A call server sees this phone's internet address, so only one a parent or carer runs is used, shared in a room."
+    }
 
     /** Calls only through a call server: see [WebRtcCalls.relayOnly]. */
     var relayOnly: Boolean
         get() = prefs.getBoolean("relayOnly", false)
         set(value) { prefs.edit().putBoolean("relayOnly", value).apply(); calls.relayOnly = value }
-    private val roomCalls = HashMap<String, RoomCall>()
+    private val roomCalls = app.kinclude.core.RoomCalls()
 
     fun start() {
         scope.launch {
@@ -162,6 +196,7 @@ class AppGraph(private val context: Context) {
     }
 
     private suspend fun open(saved: IdentityStore.Saved) {
+        openedAsChild = saved.child
         val signer = identities.signer(saved, context, { signerBridge }, ::bunkerSigner)
         // A family's own relay asks each phone to sign in as its person (NIP-42); public relays never ask.
         val auth: suspend (String, String) -> dev.forgesworn.kithmoot.protocol.NostrEvent = { relay, challenge ->
@@ -182,6 +217,8 @@ class AppGraph(private val context: Context) {
         h.start()
         _household.value = h
         KincludeService.start(context)
+        // Grant removals still owed for rooms this phone left: asked again at every start.
+        scope.launch { runCatching { spryPairing?.let { leftRooms.settle(it) } } }
         changed()
     }
 
@@ -251,7 +288,7 @@ class AppGraph(private val context: Context) {
         val file = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
             app.kinclude.core.Backup.seal(app.kinclude.core.BackupContents(saved.child, saved.name, saved.secretKey, saved.signerPackage,
                 saved.pubkey, app.kinclude.core.HouseholdJson.write(data), relays, iceServers,
-                saved.bunkerSigner, saved.bunkerClientKey, saved.bunkerRelays), passphrase)
+                saved.bunkerSigner, saved.bunkerClientKey, saved.bunkerRelays, relayOnly, hostChoices("spry.declined").sorted()), passphrase)
         }
         return file
     }
@@ -277,14 +314,30 @@ class AppGraph(private val context: Context) {
             identities.restore(saved)
         }
         if (c.relays.isNotEmpty()) relays = c.relays
-        if (c.callServers.isNotEmpty()) iceServers = c.callServers
+        // An empty list is a choice the person made (no call servers, not even the default): it comes back as it was.
+        c.callServers?.let { iceServers = it }
+        c.relayOnly?.let { relayOnly = it }
         open(identities.load()!!)
+        // Kept per person on the phone, so after opening, when this phone knows who it is.
+        c.stoppedCallServers?.forEach { setHostChoice("spry.declined", it, true) }
         backedUp() // after opening, so the rooms it counts are the ones the backup brought back
     }
 
+    /**
+     * Before forgetting the phone: tell its call server, while the pairing's key is
+     * still in hand, waiting up to 15 seconds. True when there is none or it
+     * confirmed. False means the server may still list this phone until its owner
+     * removes it there, and the person is told before they go on.
+     */
+    suspend fun tellCallServerForgotten(): Boolean {
+        val pair = spryPairing ?: return true
+        return kotlinx.coroutines.withTimeoutOrNull(15_000) { runCatching { spry.unpair(pair) }.isSuccess } ?: false
+    }
+
+    /** Delete everything on this phone. Call [tellCallServerForgotten] first. */
     fun forget() {
         pairingOffer?.cancel?.invoke(); pairingOffer = null
-        roomCalls.values.forEach { c -> scope.launch { c.close() } }
+        roomCalls.snapshot().values.forEach { c -> scope.launch { c.close() } }
         roomCalls.clear()
         _household.value?.close()
         KincludeService.stop(context)
@@ -293,38 +346,164 @@ class AppGraph(private val context: Context) {
         identities.delete()
         store.delete()
         spryFile.delete(); pairingCache = null
+        prefs.edit().remove("spry.dropped").apply()
+        prefs.all.keys.filter { it.startsWith("spry.share.") || it.startsWith("spry.owed.") || it.startsWith("spry.left.") || it.startsWith("spry.held.") }.let { keys -> prefs.edit().apply { keys.forEach(::remove) }.remove("spry.consent").remove("spry.declined").apply() }
         prefs.edit().remove("backup.at").remove("backup.rooms").apply()
         _household.value = null
         changed()
     }
 
-    fun callFor(room: app.kinclude.core.CallRoom): RoomCall = synchronized(roomCalls) {
-        roomCalls.getOrPut(room.roomId) {
-            RoomCall(room, calls, iceServers.map { WebRtcCalls.ice(it) }, onChange = { changed() }).also { c ->
+    fun callFor(room: app.kinclude.core.CallRoom): RoomCall? =
+        roomCalls.getOrCreate(room.roomId) {
+            RoomCall(room, calls, callIceServers.map { WebRtcCalls.ice(it) }, onChange = { changed() }).also { c ->
+                c.relayOnly = { relayOnly }
                 val ctx = room.callContext()
-                c.spry = app.kinclude.core.RoomSpry(spry, { spryPairing }, room.roomId, ctx.deviceSk, ctx.me, ctx.device, room.madeHere,
-                    { sharesCallServer(room.roomId) }, { c.spryRoster() }, { room.removedPeople() }, { c.publishOffer(it) })
+                c.spry = app.kinclude.core.RoomSpry(spry, { spryPairing }, room.roomId, ctx.deviceSk, ctx.me, ctx.device, room.madeHere && !isChild,
+                    { sharesCallServer(room.roomId) }, { c.spryRoster() }, { room.removedPeople() }, { c.publishOffer(it) },
+                    mayUse = ::mayUseCallServer,
+                    onDropped = { if (!spryDropped) { spryDropped = true; changed() } },
+                    owed = object : app.kinclude.core.SpryRemovalOwed {
+                        override fun get() = prefs.getString("spry.owed.${room.roomId}", null)
+                        override suspend fun set(value: String?) = persistRemoval("spry.owed.${room.roomId}", value)
+                    },
+                    ownForCalls = { !isChild },
+                    beforeGrant = { spryPairing?.let { leftRooms.clearFor(it, room.roomId) } ?: true },
+                    held = object : app.kinclude.core.SpryGrantHeld {
+                        override fun get() = prefs.getString("spry.held.${room.roomId}", null)
+                        override fun set(value: String?) { prefs.edit().apply { if (value == null) remove("spry.held.${room.roomId}") else putString("spry.held.${room.roomId}", value) }.apply() }
+                    })
                 c.watch()
             }
         }
+
+    val roomsLeft get() = roomCalls.left
+    fun callsAllowed(roomId: String) = roomCalls.allowed(roomId)
+
+    // The request may outlive the screen. Only a successful disk write allows it to start.
+    private suspend fun persistRemoval(key: String, value: String?) = kotlinx.coroutines.withContext(Dispatchers.IO) {
+        prefs.edit().putString(key, value).commit()
     }
+
+    /** Grant removals owed for rooms this phone has left, kept as `spry.left.<room>`. */
+    private val leftRooms by lazy {
+        app.kinclude.core.SpryLeftRooms(spry, object : app.kinclude.core.SpryLeftStore {
+            override fun all(): Map<String, String> = prefs.all.filterKeys { it.startsWith("spry.left.") }
+                .mapNotNull { (k, v) -> (v as? String)?.let { k.removePrefix("spry.left.") to it } }.toMap()
+            override suspend fun set(roomId: String, value: String?) = persistRemoval("spry.left.$roomId", value)
+        }) { System.currentTimeMillis() / 1000 }
+    }
+
+    /**
+     * This phone left [roomId]: its call stops, it asks for no grant there again in this
+     * run, and the node is asked to drop the room's grant, the others' keys on it. What is
+     * owed is written down first (`spry.left.<room>`, as `<pairing id>:<token>`, the token
+     * empty when it is not known), then the node is asked; if it does not confirm, it stays
+     * owed, and is settled at start-up and before any new grant, and while it is owed no
+     * grant is asked for in that room. Nothing is asked when this phone never held a grant
+     * there. Runs to the end even when the screen that asked is closed. Decided 15 December 2026.
+     */
+    suspend fun leaveRoom(roomId: String, depart: suspend () -> Unit): Boolean =
+        kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+            val c = roomCalls.leave(roomId)
+            changed()
+            // Stop media and renewal immediately, even if the node takes a long time to answer.
+            c?.let { scope.launch { it.close() } }
+            val pair = spryPairing
+            val recorded = pair?.let { p ->
+                prefs.getString("spry.owed.$roomId", null) ?: (p.id + ":").takeIf { prefs.getString("spry.held.$roomId", null) == p.id }
+            }
+            // A grant request might already be in flight. Save what we know before waiting for it.
+            val saved = recorded == null || leftRooms.owe(roomId, recorded)
+            val entry = c?.spry?.leave() ?: recorded
+            if (entry != null && (!saved || entry != recorded) && !leftRooms.owe(roomId, entry)) {
+                android.widget.Toast.makeText(context, "Couldn’t save the call server change. Please try leaving again.", android.widget.Toast.LENGTH_LONG).show()
+                return@withContext false
+            }
+            prefs.edit().remove("spry.share.$roomId").remove("spry.owed.$roomId").remove("spry.held.$roomId").apply()
+            if (pair != null && entry != null) scope.launch { runCatching { leftRooms.settle(pair) } }
+            depart()
+            changed()
+            true
+        }
 
     /** Whether this phone can start a call here: a TURN server typed in, its own paired server, or one shared in the room. */
     fun canStartCall(room: app.kinclude.core.CallRoom): Boolean =
-        canStartCalls || spryPairing != null || roomCalls[room.roomId]?.spry?.available() == true
+        callsAllowed(room.roomId) && (canStartCalls || (spryPairing != null && !isChild) || roomCalls[room.roomId]?.spry?.available() == true)
 
     /** "Share my call server here", for a room this phone did not make. Kept on this phone only. */
     fun sharesCallServer(roomId: String): Boolean = prefs.getBoolean("spry.share.$roomId", false)
-    suspend fun setShareCallServer(room: app.kinclude.core.CallRoom, on: Boolean) {
+
+    /** What the saved identity says this phone is, set when it opens: the household's file says it too. */
+    @Volatile private var openedAsChild: Boolean? = null
+    /**
+     * A phone is an adult's only when both the saved identity and the household say so. A
+     * household file with its kind missing reads as an adult's (HouseholdJson), so one
+     * source is not enough: anything unknown or disputed is treated as a child's.
+     */
+    private val isChild: Boolean get() = !app.kinclude.core.knownAdult(openedAsChild, _household.value?.data?.child)
+
+    /**
+     * Turn sharing on or off, in KithMoot's order: off takes effect on this phone
+     * at once, then the node is asked to drop the room's access. False when the
+     * node did not confirm: the others may keep access until the grant runs out,
+     * and the screen says so. A child's phone can stop sharing, never start.
+     */
+    suspend fun setShareCallServer(room: app.kinclude.core.CallRoom, on: Boolean): Boolean {
+        if (!callsAllowed(room.roomId)) return false
+        if (on && isChild) return true
         prefs.edit().putBoolean("spry.share.${room.roomId}", on).apply()
-        val s = callFor(room).spry ?: return
-        if (on) runCatching { s.maintain() } else runCatching { s.stopSharing(); s.maintain() }
+        val s = callFor(room)?.spry
+        // Off runs to the end even when the screen that asked is closed; the removal is written down before the node is asked.
+        val confirmed = if (on || s == null) true else kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) { s.stopSharing() }
+        runCatching { s?.maintain() }
+        changed()
+        return confirmed
+    }
+
+    /**
+     * This person's guardians, for every call-server decision: whoever the signed family
+     * links say (they must both be signed, and an unlink ends them), as the rooms' own
+     * rules read them. Not the pairing list, which an unlink does not change.
+     */
+    private val myGuardians: Set<String>
+        get() = _household.value?.let { h -> h.family.guardiansOf(h.me).toSet() } ?: emptySet()
+
+    /**
+     * The per-host check, in the shape of KithMoot's `mayUse`: whether this phone may use the
+     * call server at [where] that the member [host] shares. The rule is
+     * [app.kinclude.core.mayUseCallServer]; this hands it what the phone knows.
+     */
+    fun mayUseCallServer(host: String?, where: String): Boolean {
+        val h = _household.value ?: return false
+        return app.kinclude.core.mayUseCallServer(app.kinclude.core.CallServerChooser(h.me, !isChild, myGuardians,
+            hostChoices("spry.consent"), hostChoices("spry.declined")), host, where)
+    }
+    /** Whether [host] would be usable but for the person's own "stop using": what lets a child take that back. */
+    fun mayUseCallServerIfNotDeclined(host: String): Boolean =
+        _household.value != null && (!isChild || host in myGuardians)
+    /** Whether the person on this phone can say yes to a host: an adult can; a child can only say no. */
+    val choosesCallServers: Boolean get() = !isChild
+    /** Kept on this phone only, each entry `<me>:<host>` as KithMoot's consent list is. */
+    private fun hostChoices(key: String): Set<String> {
+        val me = _household.value?.me ?: return emptySet()
+        return (prefs.getStringSet(key, emptySet()) ?: emptySet()).filter { it.startsWith("$me:") }.map { it.substringAfter(':') }.toSet()
+    }
+    private fun setHostChoice(key: String, host: String, on: Boolean) {
+        val me = _household.value?.me ?: return
+        val next = (prefs.getStringSet(key, emptySet()) ?: emptySet()).toMutableSet().apply { if (on) add("$me:$host") else remove("$me:$host") }
+        prefs.edit().putStringSet(key, next).apply()
+    }
+    /** The person's choice about a shared server, under its [app.kinclude.core.callServerChoice] key: use it, or stop using it. */
+    fun setUseCallServer(choice: String, use: Boolean) {
+        setHostChoice("spry.declined", choice, !use)
+        if (use && !isChild) setHostChoice("spry.consent", choice, true)
+        if (!use) setHostChoice("spry.consent", choice, false)
         changed()
     }
 
     fun activeCall(): Pair<app.kinclude.core.CallRoom, RoomCall>? {
         val h = _household.value ?: return null
-        return roomCalls.entries.firstNotNullOfOrNull { (id, c) ->
+        return roomCalls.snapshot().entries.firstNotNullOfOrNull { (id, c) ->
             val room: app.kinclude.core.CallRoom? = h.rooms[id] ?: h.kithmoot[id]
             if (room != null && c.status != RoomCall.Status.IDLE) room to c else null
         }

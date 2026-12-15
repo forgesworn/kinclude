@@ -276,7 +276,10 @@ private fun ThisPhone(graph: AppGraph, h: Household) {
     val clipboard = LocalClipboardManager.current
     var relays by remember { mutableStateOf(graph.relays.joinToString("\n")) }
     var ice by remember { mutableStateOf(graph.iceServers.joinToString("\n")) }
+    var iceRefused by remember { mutableStateOf<String?>(null) }
     var forget by remember { mutableStateOf(false) }
+    var forgetting by remember { mutableStateOf<String?>(null) }
+    val forgetScope = rememberCoroutineScope()
     var backup by remember { mutableStateOf(false) }
     val npub = Npub.encode(h.me)
     Section("This phone")
@@ -304,7 +307,8 @@ private fun ThisPhone(graph: AppGraph, h: Household) {
         Text("Calls connect reliably only through a call server: your own, or one family or friends share. Kinclude has none of its own.",
             style = MaterialTheme.typography.bodySmall)
         CallServerPairing(graph)
-        Text("Or type in a TURN server: each on its own line, with its username and password after the address. Without any call server you can still join calls others start.",
+        Text(if (graph.choosesCallServers) "Or type in a TURN server: each on its own line, with its username and password after the address. Without any call server you can still join calls others start."
+            else "On a child's phone only stun: lines can be typed here. A call server sees this phone's internet address, so only one a parent or carer runs is used, shared in a room.",
             style = MaterialTheme.typography.bodySmall)
         OutlinedTextField(ice, { ice = it }, Modifier.fillMaxWidth(), textStyle = MaterialTheme.typography.bodySmall, keyboardOptions = Addresses)
         var relayOnly by remember { mutableStateOf(graph.relayOnly) }
@@ -316,18 +320,29 @@ private fun ThisPhone(graph: AppGraph, h: Household) {
             }
             Switch(relayOnly, { relayOnly = it; graph.relayOnly = it })
         }
+        iceRefused?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
         OutlinedButton({
             graph.relays = relays.split(Regex("\\s+")).filter { it.startsWith("ws") }
-            graph.iceServers = ice.split('\n').map { it.trim() }.filter { it.isNotEmpty() }
+            iceRefused = graph.saveIceServers(ice.split('\n'))
+            ice = graph.iceServers.joinToString("\n")
         }) { Text("Save (applies next time Kinclude starts)") }
     }
     OutlinedButton({ forget = true }, Modifier.fillMaxWidth(), colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error)) { Text("Forget this phone") }
     if (forget) AlertDialog(
-        onDismissRequest = { forget = false },
+        onDismissRequest = { if (forgetting != "asking") { forget = false; forgetting = null } },
         title = { Text("Forget this phone?") },
-        text = { Text("Your rooms and key are deleted from this phone. Only a backup can bring them back.") },
-        confirmButton = { TextButton({ forget = false; graph.forget() }) { Text("Forget") } },
-        dismissButton = { TextButton({ forget = false }) { Text("Cancel") } },
+        text = { Text(when (forgetting) {
+            "asking" -> "Telling your call server this phone is going…"
+            "unreached" -> "Your call server could not be reached, so it may still list this phone until you remove it there. Your rooms and key are deleted from this phone. Only a backup can bring them back."
+            else -> "Your rooms and key are deleted from this phone. Only a backup can bring them back."
+        }) },
+        confirmButton = { TextButton({
+            if (forgetting == "unreached") { forget = false; forgetting = null; graph.forget() }
+            else { forgetting = "asking"; forgetScope.launch {
+                if (graph.tellCallServerForgotten()) { forget = false; forgetting = null; graph.forget() } else forgetting = "unreached"
+            } }
+        }, enabled = forgetting != "asking") { Text(if (forgetting == "unreached") "Forget anyway" else "Forget") } },
+        dismissButton = { TextButton({ forget = false; forgetting = null }, enabled = forgetting != "asking") { Text("Cancel") } },
     )
 }
 
@@ -341,9 +356,22 @@ private fun CallServerPairing(graph: AppGraph) {
     var busy by remember { mutableStateOf(false) }
     var problem by remember { mutableStateOf<String?>(null) }
     if (pair != null) {
-        Text("Paired with ${java.net.URI(pair.endpoint).host}. Calls in rooms you made go through it, for everyone in them. In other rooms it carries your own calls, and you can share it from the room's people list.",
+        val host = java.net.URI(pair.endpoint).host
+        if (graph.spryDropped) Text("$host no longer knows this phone, so calls do not go through it. Unpair, then pair again with a new link from the node.",
+            color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+        else Text("Paired with $host. Calls in rooms you made go through it, for everyone in them. In other rooms it carries your own calls, and you can share it from the room's people list.",
             style = MaterialTheme.typography.bodySmall)
-        OutlinedButton({ busy = true; scope.launch { graph.unpairCallServer(); busy = false } }, enabled = !busy) { Text("Unpair") }
+        OutlinedButton({
+            busy = true; problem = null
+            scope.launch {
+                try { graph.unpairCallServer() }
+                catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                catch (e: Exception) { problem = "$host did not confirm, so this phone is still paired and its access still stands. Try again when the node can be reached." }
+                busy = false
+            }
+        }, enabled = !busy) { Text("Unpair") }
+    } else if (!graph.choosesCallServers) {
+        // A child's phone does not pair with a call server; it can only unpair one it already has.
     } else {
         OutlinedTextField(link, { link = it; problem = null }, Modifier.fillMaxWidth(), label = { Text("Pairing link from your node") },
             textStyle = MaterialTheme.typography.bodySmall, keyboardOptions = Addresses, singleLine = true)
@@ -352,7 +380,7 @@ private fun CallServerPairing(graph: AppGraph) {
             scope.launch {
                 problem = try { graph.pairCallServer(link); link = ""; null }
                     catch (e: IllegalArgumentException) { e.message }
-                    catch (e: app.kinclude.core.SpryException) { if (e.status == 403) "That link has been used or has expired. Make a new one on your node." else e.message }
+                    catch (e: app.kinclude.core.SpryException) { if (e.status == 401 || e.status == 403) "That link has been used or has expired, or the node has all 16 of its pairings. Make a new link on your node." else e.message }
                 busy = false
             }
         }, enabled = !busy && link.isNotBlank()) { Text("Pair") }
