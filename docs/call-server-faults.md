@@ -1,11 +1,12 @@
-# Call-server pairing: faults found in review, and what this branch does
+# Call-server pairing review for Kinclude 0.2.6
 
-**Status:** experimental, on the local branch `fix/call-server-faults`, cut
-from `main` at `07e889d` (Kinclude 0.2.5). Nothing here is on `main`, pushed,
-or released. Android only: the web app has no call-server client.
+[PR #4](https://github.com/forgesworn/kinclude/pull/4) merged on 15 December
+2026 at `076320d`. This is the Android work for 0.2.6 (build 10). The web
+app has no call-server client. The [releases page](https://github.com/forgesworn/kinclude/releases)
+lists the signed builds.
 
-Commits: `002ff8d` (the fixes), `a30f411` (a note), then the rework to
-follow KithMoot. This note describes the branch as it now stands.
+In the review below, “this branch” refers to the changes in #4 and “main”
+to the version reviewed at `07e889d` (0.2.5).
 
 A review of the call-server pairing on `main` (the Spry pairing committed
 there from 11 December 2026) found four faults and some smaller ones. Each
@@ -328,9 +329,10 @@ does not run in CI as it stands.
   nothing here does. `IceServer` is still a data class whose `toString`
   would print the password; not changed.
 - **Nodes in managed-rooms mode refusing this pairing:** not looked at.
-- **Flaky tests on `main`:** `Nip46Test.anApprovalPageIsHandedOn…` and
-  `CallTest.anOpenRoomConnectsSilently…` each failed once in CI and pass
-  here. Not looked at.
+- **Test relay timing.** In `facf566` the in-memory relay starts listening
+  when a subscription is made. Live events received during replay wait for
+  the stored events and end-of-stored-events marker. The regression test
+  in `78442b8` publishes an ephemeral event before replay starts.
 
 ## Against the shared-library plan
 
@@ -432,7 +434,12 @@ Read from the code, not measured.
 
 ## What was run
 
-All on one machine, with JDK 21.
+- **Final review.** At `a4ff601`, 105 local core and network tests passed
+  with JDK 21. The public relay test was skipped. The app and its Android
+  tests compiled. At `c46ef74` the release build produced an unsigned 0.2.6
+  APK. One emulator run saw the sent message in the chat but “No messages
+  yet” in the list. The parallel run and the rerun on the same commit
+  passed. Check the chat list on a phone when testing the signed build.
 
 - **At the commit that drops the guardian tie-break (after the second review), the full run:**
   `./gradlew --rerun-tasks :core:test :net:test :app:compileDebugKotlin
@@ -446,7 +453,7 @@ All on one machine, with JDK 21.
 - **Earlier, at `866768c`:** two full runs each had one failure,
   `Nip46Test.anApprovalPageIsHandedOnAndTheRequestWaitsForTheRealAnswer`
   ("Your signer did not answer"), the timing test that also failed once in
-  CI on `main`. This branch does not touch it. It passed in every other
+  CI on `main`. Before the relay fix, it passed in every other
   full run, including the one above; the machine's load average was about
   9 when it failed and about 3.5 when it passed. Read as flaky under load,
   not proved.
