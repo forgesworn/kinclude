@@ -103,11 +103,12 @@ fun ChatScreen(graph: AppGraph, roomId: String, back: () -> Unit, call: () -> Un
         onPauseOrDispose { if (graph.notifier.visibleRoom == roomId) graph.notifier.visibleRoom = null }
     }
 
+    val left by graph.roomsLeft.collectAsStateWithLifecycle()
     val startCall = rememberCall(graph, room, onStarted = call)
     // While the room is on screen, with Kinclude in front, this phone is here, as a KithMoot phone sees it.
     androidx.lifecycle.compose.LifecycleResumeEffect(roomId) {
-        val release = graph.callFor(room).open()
-        onPauseOrDispose { release() }
+        val release = graph.callFor(room)?.open()
+        onPauseOrDispose { release?.invoke() }
     }
 
     Scaffold(
@@ -128,7 +129,7 @@ fun ChatScreen(graph: AppGraph, roomId: String, back: () -> Unit, call: () -> Un
                     if (v.reading) {
                         // Calls start only from a phone with its own call (TURN) server: without one too many
                         // never connect. Anyone can still join a call someone else started.
-                        if (graph.canStartCall(room)) {
+                        if (roomId !in left && graph.canStartCall(room)) {
                             IconButton({ startCall(true) }) { Icon(Icons.Filled.Videocam, "Video call") }
                             IconButton({ startCall(false) }) { Icon(Icons.Filled.Call, "Voice call") }
                         }
@@ -147,7 +148,7 @@ fun ChatScreen(graph: AppGraph, roomId: String, back: () -> Unit, call: () -> Un
             OversightLines(h, v, names) { people = true }
             // A call is on and this phone is not in it: say so where it can be joined. The roster shows
             // calls from either app; the room's history covers a phone that has not heard the roster yet.
-            if (v.reading) LiveCallCard(graph, room, names, startCall) {
+            if (v.reading && roomId !in left) LiveCallCard(graph, room, names, startCall) {
                 v.call?.takeIf { c -> c.on.none { it.participant == h.me } }?.let { c -> c.on.map { it.participant }.distinct() to c.on.any { it.video } }
             }
             v.stateProblem?.let { Notice("This room changed in a way this phone could not check: $it. It is showing the last state it could check.") }
@@ -351,7 +352,7 @@ private fun PeopleSheet(graph: AppGraph, h: Household, room: KincludeRoom, v: Ro
                         }, Modifier.fillMaxWidth()) { Text("Send ${p.name ?: names(p.invitee)} a KithMoot link") }
                     }
                 }
-                if (graph.spryPairing != null && !room.madeHere && v.reading && (graph.choosesCallServers || graph.sharesCallServer(room.roomId))) {
+                if (graph.callsAllowed(room.roomId) && graph.spryPairing != null && !room.madeHere && v.reading && (graph.choosesCallServers || graph.sharesCallServer(room.roomId))) {
                     HorizontalDivider()
                     ShareCallServer(graph, room)
                 }
@@ -370,7 +371,7 @@ private fun PeopleSheet(graph: AppGraph, h: Household, room: KincludeRoom, v: Ro
                 }
                 if (v.creator != h.me && v.role != null && v.role != MemberRole.GUARDIAN) {
                     Spacer(Modifier.size(4.dp))
-                    TextButton({ scope.launch { room.remove(h.me); graph.leftRoom(room.roomId); close() } }, colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) { Text("Leave this room") }
+                    TextButton({ scope.launch { if (graph.leaveRoom(room.roomId) { room.remove(h.me) }) close() } }, colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) { Text("Leave this room") }
                 }
             }
         },
@@ -386,7 +387,7 @@ fun rememberCall(graph: AppGraph, room: app.kinclude.core.CallRoom, onStarted: (
     var problem by remember { mutableStateOf<String?>(null) }
     val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { granted ->
         if (granted[Manifest.permission.RECORD_AUDIO] == true) scope.launch {
-            val call = graph.callFor(room)
+            val call = graph.callFor(room) ?: return@launch
             // The call screen opens only for a call that was joined: a failure is said here instead.
             try { call.join(wantVideo && granted[Manifest.permission.CAMERA] == true); onStarted() }
             catch (e: kotlinx.coroutines.CancellationException) { throw e }
@@ -397,7 +398,8 @@ fun rememberCall(graph: AppGraph, room: app.kinclude.core.CallRoom, onStarted: (
         AlertDialog(onDismissRequest = { problem = null }, confirmButton = { TextButton({ problem = null }) { Text("OK") } },
             title = { Text("The call did not start") }, text = { Text(said) })
     }
-    return { video ->
+    return start@{ video ->
+        if (!graph.callsAllowed(room.roomId)) return@start
         wantVideo = video
         launcher.launch(if (video) arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.CAMERA) else arrayOf(Manifest.permission.RECORD_AUDIO))
     }
@@ -410,7 +412,7 @@ fun rememberCall(graph: AppGraph, room: app.kinclude.core.CallRoom, onStarted: (
 internal fun LiveCallCard(graph: AppGraph, room: app.kinclude.core.CallRoom, names: (String) -> String, startCall: (Boolean) -> Unit,
                           history: () -> Pair<List<String>, Boolean>? = { null }) {
     val live = fromGraph(graph, room.roomId, "live-call") {
-        val call = graph.callFor(room)
+        val call = graph.callFor(room) ?: return@fromGraph null
         if (call.status != app.kinclude.core.RoomCall.Status.IDLE) null
         else call.onCall().takeIf { it.isNotEmpty() }?.let { on -> on.map { it.participant }.distinct() to on.any { it.video } }
     }
@@ -431,7 +433,7 @@ internal fun ShareCallServer(graph: AppGraph, room: app.kinclude.core.CallRoom) 
             Text("Everyone in this room can then call through it. Turning it off ends their access within five minutes once your call server confirms it.",
                 style = MaterialTheme.typography.bodySmall)
             problem?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
-                ?: fromGraph(graph, room.roomId, "removal-owed") { graph.callFor(room).spry?.removalOwed() == true }?.takeIf { it }?.let {
+                ?: fromGraph(graph, room.roomId, "removal-owed") { graph.callFor(room)?.spry?.removalOwed() == true }?.takeIf { it }?.let {
                     Text(app.kinclude.core.SPRY_REMOVAL_OWED, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
                 }
         }
@@ -457,7 +459,8 @@ internal fun ShareCallServer(graph: AppGraph, room: app.kinclude.core.CallRoom) 
  */
 @Composable
 internal fun SharedCallServers(graph: AppGraph, room: app.kinclude.core.CallRoom, names: (String) -> String) {
-    val offered = fromGraph(graph, room.roomId, "shared-call-servers") { graph.callFor(room).spry?.offered() ?: emptyList() } ?: return
+    if (!graph.callsAllowed(room.roomId)) return
+    val offered = fromGraph(graph, room.roomId, "shared-call-servers") { graph.callFor(room)?.spry?.offered() ?: emptyList() } ?: return
     if (offered.isEmpty()) return
     HorizontalDivider()
     for (o in offered) {

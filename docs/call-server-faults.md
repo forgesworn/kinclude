@@ -51,7 +51,7 @@ run; paths under `app/src/main/kotlin/dev/forgesworn/kithmoot/`):
   to be removed.
 - **A shared server in use is kept while its logins work**, as before;
   when a login fails, the newest other one the phone may use is tried in
-  the same call. KithMoot uses the newest descriptor.
+  the same call. Earlier failures expire at the next login attempt. KithMoot uses the newest descriptor.
 - **"Stop using".** A person can say no to a host they were using, and take
   it back (`spry.declined`). KithMoot keeps consents and has no way to
   withdraw one.
@@ -130,7 +130,7 @@ at any tier, uses only a guardian's server.
 Code: `core/.../Spry.kt` (`mayUseCallServer`, `callServerChoice`,
 `spryOfferHost`, `childTypedServers`, `RoomSpry` `ownForCalls`); `core/.../Call.kt` (the notice); `core/.../Backup.kt`;
 `app/.../AppGraph.kt` (`myGuardians`, `mayUseCallServer`,
-`setUseCallServer`, `saveIceServers`, `leftRoom`);
+`setUseCallServer`, `saveIceServers`, `leaveRoom`);
 `app/.../ui/Chat.kt` and `ui/KithMootChat.kt` (`SharedCallServers`);
 `ui/Family.kt` (the typed servers).
 
@@ -207,13 +207,28 @@ told the node. Pairings left behind count against the node's limit of 16.
   any new grant, and while one is owed for a room no grant is asked for
   there (`SpryLeftRooms.clearFor`), so the node never renews the old grant
   in place and a later settlement never removes a grant the room is using
-  (`AppGraph.leftRoom`, `SpryLeftRooms`, `settleRoomRemoval`). Unpairing
+  (`AppGraph.leaveRoom`, `SpryLeftRooms`, `settleRoomRemoval`). Unpairing
   clears it, since the node drops every grant with the pairing. Added after
   the review at `4da30b5`; decided 15 December 2026; tightened after the
   second review at `6024ea7`.
 - **Stopping sharing** writes the removal owed before the node is asked,
   and runs to the end even when the screen that asked closes, so a
   cancelled request leaves it owed, not forgotten.
+
+Both Stop and Leave wait for a successful preference write before asking
+the node. A failed write or clear holds back new grants until it succeeds.
+`RoomCalls` closes the room locally in the same run, including when the
+creator is offline and the chat still shows the old membership.
+
+**Phone checks to repeat on this revision**
+
+1. Take the creator offline. With another parent in a call, leave on the
+   child's phone with chat open. Check that Join, voice and video stay
+   unavailable after resuming the chat and returning from a permission prompt.
+2. Stop sharing while offline and close the screen. Reopen the app, restore
+   connectivity and check the old grant is removed before a new one appears.
+3. With two permitted servers, fail the first login, then recover that server
+   and fail the second. Check that the next renewal returns to the first.
 
 **Tested** (fake node): `turningSharingOffIsNotDoneUntilTheNodeConfirms`
 (off at once, not confirmed, the removal owed settled before the next
@@ -230,7 +245,7 @@ removed, a new one made, and a later settlement leaves it alone),
 `theNodesSixteenPairingsAreItsLimit`, `theFakeRemovesAsTheRealNodeDoes`.
 Against the real node: `RealSpryNodeTest` (a member refused once sharing
 is off and confirmed; the removal owed settled when the node is back).
-**Not tested:** the screens; `forget`; `AppGraph.leftRoom` itself (its
+**Not tested:** the screens; `forget`; `AppGraph.leaveRoom` itself (its
 records and the screen that stays open on a room left), which the phones
 can show.
 

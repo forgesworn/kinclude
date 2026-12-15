@@ -582,13 +582,88 @@ class SpryTest {
         kid.hear(mums, mumPk)
         assertTrue("the newest is used first", kid.prepare().all { it.urls.contains(node.host) })
 
-        // Mum stops sharing: her grant goes at her node. The next login moves to dad's, in the same call.
-        client.removeGrant(mumPair, mums)
+        // Mum's server goes offline. The next login moves to Dad's, in the same call.
+        node.down = true
         node.clock += 400; other.clock = node.clock
         val moved = kid.renew()
         assertNotNull("moved to dad's: ${kid.problem}", moved)
         assertTrue(moved!!.all { it.urls.contains(other.host) })
         assertTrue(kid.prepare().all { it.urls.contains(other.host) })
+
+        // Mum's server recovers as Dad's goes down. Earlier failures must not exclude it.
+        node.down = false
+        other.down = true
+        node.clock += 400; other.clock = node.clock
+        val back = kid.renew()
+        assertTrue(back != null && back.isNotEmpty() && back.all { it.urls.contains(node.host) })
+
+        // A permanent withdrawal also moves to the other server.
+        other.down = false
+        client.removeGrant(mumPair, mums)
+        node.clock += 400; other.clock = node.clock
+        assertTrue(kid.renew()?.any { it.urls.contains(other.host) } == true)
+        kid.leave()
+        val before = node.requests.size + other.requests.size
+        node.clock += 220; other.clock = node.clock
+        assertFalse(kid.available())
+        assertEquals(null, kid.renew())
+        assertEquals(before, node.requests.size + other.requests.size)
+    }
+
+    @Test fun aFailedLeaveWriteOrClearHoldsBackNewGrants() = runBlocking {
+        val pair = client.pair(SpryPairLink.parse(node.pairingLink(), node.clock))
+        val roomId = "42".repeat(32)
+        client.grant(pair, roomId)
+        var writable = false
+        var removable = false
+        val storage = object : SpryLeftStore {
+            val memory = MemoryLeftStore()
+            override fun all() = memory.all()
+            override suspend fun set(roomId: String, value: String?): Boolean {
+                if (!writable) return false
+                memory.set(roomId, value)
+                return value != null || removable
+            }
+        }
+        val left = SpryLeftRooms(client, storage) { node.clock }
+        val before = node.requests.size
+        assertFalse(left.owe(roomId, pair.id + ":"))
+        assertFalse(left.clearFor(pair, roomId))
+        assertEquals(before, node.requests.size)
+        writable = true
+        assertFalse(left.clearFor(pair, roomId))
+        assertTrue(node.grants.isEmpty())
+        val lookups = node.requests.count { it == "/v1/grants" }
+        removable = true
+        assertTrue(left.clearFor(pair, roomId))
+        assertEquals(lookups, node.requests.count { it == "/v1/grants" })
+    }
+
+    @Test fun stopDoesNotContactNodeUntilTheRecordIsDurable() = runBlocking {
+        val pair = client.pair(SpryPairLink.parse(node.pairingLink(), node.clock))
+        var writable = false
+        val storage = object : SpryRemovalOwed {
+            var value: String? = null
+            override fun get() = value
+            override suspend fun set(value: String?): Boolean {
+                if (writable) this.value = value
+                return writable
+            }
+        }
+        val r = RoomSpry(client, { pair }, "41".repeat(32), Entropy.bytes(32), mumPk, "dd".repeat(32), false,
+            { chosen }, { emptyList() }, { emptySet() }, {}, { node.clock }, mayUse = { _, _ -> false }, owed = storage)
+        chosen = true
+        r.maintain()
+        chosen = false
+        val before = node.requests.size
+        assertFalse(r.stopSharing())
+        r.maintain()
+        assertTrue(r.removalOwed())
+        assertEquals(before, node.requests.size)
+        writable = true
+        assertTrue(r.stopSharing())
+        assertTrue(node.grants.isEmpty())
+        assertFalse(r.removalOwed())
     }
 
     @Test fun aPhoneThatNeverHeldAGrantHereAsksNothingWhenItStopsOrLeaves() = runBlocking {

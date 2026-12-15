@@ -23,6 +23,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -219,6 +221,30 @@ fun liveCalls(entries: List<Pair<String, CallMembership>>): List<LiveCall> =
     entries.groupBy { it.second.id }.map { (id, l) -> LiveCall(id, l.map { it.first }.distinct().size, l.minOf { it.second.since }) }
         .sortedWith(compareByDescending<LiveCall> { it.devices }.thenBy { it.since }.thenBy { it.id })
 
+/** The room creator can be offline. A local leave takes effect before the next signed membership update. */
+class RoomCalls {
+    private val calls = mutableMapOf<String, RoomCall>()
+    private val departed = MutableStateFlow<Set<String>>(emptySet())
+    val left = departed.asStateFlow()
+
+    fun allowed(id: String) = id !in left.value
+    @Synchronized operator fun get(id: String) = calls[id]
+    @Synchronized fun snapshot() = calls.toMap()
+    @Synchronized fun getOrCreate(id: String, create: () -> RoomCall): RoomCall? =
+        if (!allowed(id)) null else calls.getOrPut(id, create)
+
+    @Synchronized fun leave(id: String): RoomCall? {
+        departed.value += id
+        return calls.remove(id)?.also { it.retire() }
+    }
+
+    @Synchronized fun clear() {
+        calls.values.forEach { it.retire() }
+        calls.clear()
+        departed.value = emptySet()
+    }
+}
+
 /**
  * A mesh call in a room. The join is recorded first; a phone connects only to
  * devices the roster shows on its call and the room admits; the call follows
@@ -281,6 +307,17 @@ class RoomCall(
     private fun ctx() = room.callContext()
     private fun changed() { onChange?.invoke() }
 
+    @Volatile private var retired = false
+
+    internal fun retire() {
+        retired = true
+        spry?.retire()
+    }
+
+    private fun checkOpen() {
+        if (retired) throw CallException("You have left this room.")
+    }
+
     fun watch() {
         scope.launch {
             if (unwatchRoom == null) unwatchRoom = room.subscribe { scope.launch { onRoomChange() } }
@@ -297,6 +334,7 @@ class RoomCall(
      */
     fun open(): () -> Unit {
         scope.launch {
+            if (retired) return@launch
             if (opens++ == 0) {
                 if (unwatchRoom == null) unwatchRoom = room.subscribe { scope.launch { onRoomChange() } }
                 watchDescriptors()
@@ -387,6 +425,7 @@ class RoomCall(
     /** Join, or start, the room's call. The join is recorded, and the relay
      *  has acknowledged it, before the roster, bells, signals or media go anywhere. */
     suspend fun join(withVideo: Boolean) = withContext(engine) {
+        checkOpen()
         if (status != Status.IDLE) return@withContext
         if (ctx().epoch == null) throw IllegalStateException("You cannot join this call: you cannot read this room at the moment.")
         if (unwatchRoom == null) unwatchRoom = room.subscribe { scope.launch { onRoomChange() } }
@@ -396,7 +435,7 @@ class RoomCall(
         releaseRoster = room.roster.hold()
         try {
             // A call server another member shared arrives in the room's descriptors: give it a moment.
-            spry?.let { s -> val until = System.currentTimeMillis() + lookMs; while (!s.available() && System.currentTimeMillis() < until) delay(100) }
+            spry?.let { s -> val until = System.currentTimeMillis() + lookMs; while (!retired && !s.available() && System.currentTimeMillis() < until) delay(100) }
             iceServers = typed + (spry?.let { runCatching { it.prepare() }.getOrDefault(emptyList()) } ?: emptyList())
             // A call server that should have carried this call and did not answer is said, not hidden.
             val relays = iceServers.any { it.urls.startsWith("turn:") || it.urls.startsWith("turns:") }
@@ -406,14 +445,18 @@ class RoomCall(
             // Said whenever "Always relay calls" is off, not only after a failure: the call may go directly. Decided by the owner, 15 December 2026.
             notice = if (relayOnly()) null else listOfNotNull(trouble?.takeIf { !relays },
                 "\"Always relay calls\" is off, so this call can go directly between the phones, and each can then see the other's internet address.").joinToString(" ")
+            checkOpen()
             local = env.startLocal(withVideo)
+            checkOpen()
             video = withVideo
             // A roster only just held has not heard anyone yet: give it a moment.
-            if (fresh) { val until = System.currentTimeMillis() + lookMs; while (onCalls().isEmpty() && System.currentTimeMillis() < until) delay(100) }
+            if (fresh) { val until = System.currentTimeMillis() + lookMs; while (!retired && onCalls().isEmpty() && System.currentTimeMillis() < until) delay(100) }
+            checkOpen()
             val live = liveCalls(onCalls().map { it.entry.device to it.entry.call!! })
             id = live.firstOrNull()?.id ?: room.recordedCall() ?: Entropy.bytes(16).toHex()
             since = ctx().now()
             room.recordCall(id!!, join = true, video = withVideo)
+            checkOpen()
         } catch (t: Throwable) {
             local?.stop(); local = null; status = Status.IDLE; id = null; releaseRoster?.invoke(); releaseRoster = null; changed(); throw t
         }
@@ -427,6 +470,7 @@ class RoomCall(
     }
 
     private suspend fun beat() {
+        if (retired) return
         spry?.let { s -> runCatching { s.renew() }.getOrNull()?.let { fresh -> applyIceServers(typed + fresh) } }
         reconcile(); changed()
     }
@@ -681,6 +725,7 @@ class RoomCall(
     }
 
     suspend fun close() {
+        retire()
         leave()
         withContext(engine) {
             stopMesh(); releaseOpen?.invoke(); releaseOpen = null; opens = 0

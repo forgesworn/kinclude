@@ -63,7 +63,9 @@ fun CallScreen(graph: AppGraph, roomId: String, back: () -> Unit) {
     val household by graph.household.collectAsStateWithLifecycle()
     val h = household ?: return
     val room: app.kinclude.core.CallRoom = h.rooms[roomId] ?: h.kithmoot[roomId] ?: run { back(); return }
-    val call = remember(roomId) { graph.callFor(room) }
+    val left by graph.roomsLeft.collectAsStateWithLifecycle()
+    if (roomId in left) { back(); return }
+    val call = graph.callFor(room) ?: run { back(); return }
     val scope = rememberCoroutineScope()
     val state = fromGraph(graph, roomId) {
         val views = h.views().values.toList()

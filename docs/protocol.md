@@ -397,16 +397,22 @@ its own (one paired before is kept only to be removed), and of typed
 servers it keeps only `stun:` lines. An offer the phone may not use is
 never contacted, and a later offer does not displace the one in use while
 its logins work; when one fails, the newest other offer the phone may use
-is tried, within the same call. When
+is tried within the same call. Each renewal can try a recovered server again.
+When
 "Always relay calls" is off, the call screen says the call can go directly
 between the phones. A backup keeps "Always relay calls" and the servers the
 person stopped using.
 
-Stopping sharing takes effect on the phone at once; the node is then asked
-to drop the grant, and when it does not confirm the phone says the others
-may keep access until it runs out. The removal is then kept, through a
-restart, and asked again before the phone asks that node for anything new
-in that room: the node renews a room's grant in place, with the others'
+Leaving closes calls for that room on this phone for the rest of the run.
+Even when the room creator is offline and the chat is still readable,
+a screen left open cannot start or join a call or renew a login.
+
+Stopping sharing takes effect on the phone at once. Both Stop and Leave
+save the outstanding removal to disk before contacting the node. If the
+write fails, the phone holds the request back and shows a warning. If the
+node does not confirm, others may keep access until the grant runs out.
+The phone retries the removal before asking for another grant in that room.
+This matters because the node renews a room's grant in place, with the others'
 keys still on it, so asking for a fresh one first would give their access
 another 30 days. A phone stays paired, key kept, when the
 node did not confirm its removal. A node that answers a grant request with

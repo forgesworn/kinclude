@@ -135,6 +135,28 @@ class CallTest {
         samCall.close(); dadCall.close(); h.close()
     }
 
+    @Test fun leavingBlocksNewAndRememberedCallsWithTheRoomCreatorOffline() = runBlocking {
+        val h = household(Tier.FIRST_MESSAGES)
+        val mum = call(h.mumRoom, FakeEnv("Mum"))
+        val calls = RoomCalls()
+        val id = h.samRoom.roomId
+        val env = FakeEnv("Sam")
+        val old = calls.getOrCreate(id) { call(h.samRoom, env) }!!
+        try {
+            mum.join(withVideo = false)
+            settle(h)
+            h.dadRoom.close() // nobody can publish the membership update yet
+            calls.leave(id)
+            h.samRoom.remove(h.sam.pk)
+            val view = h.samRoom.view()
+            assertTrue(view.reading && view.call != null)
+            assertTrue(!calls.allowed(id))
+            assertNull(calls.getOrCreate(id) { error("created another call") })
+            try { old.join(false); fail("joined after leaving") } catch (_: CallException) {}
+            assertTrue(env.asked.isEmpty())
+        } finally { old.close(); mum.close(); h.close() }
+    }
+
     @Test fun alwaysRelayCallsRefusesACallWithNothingToRelayThrough() = runBlocking {
         val h = household(Tier.FIRST_MESSAGES)
         val env = FakeEnv("Sam")
