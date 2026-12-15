@@ -463,20 +463,20 @@ internal fun SharedCallServers(graph: AppGraph, room: app.kinclude.core.CallRoom
     for (o in offered) {
         val host = o.host
         val who = host?.let(names)
+        // An adult chooses every server once, named or not; a child can only stop using a guardian's, and take that back.
+        val canChoose = graph.choosesCallServers || (host != null && graph.mayUseCallServerIfNotDeclined(host))
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Text(if (who != null) "A call server shared by $who" else "A call server is shared here", fontWeight = FontWeight.SemiBold)
                 Text(when {
-                    who == null && o.usable -> "Calls here can go through ${o.where}. Nobody in the room can be named as sharing it, and whoever runs it can see this phone's internet address."
-                    who == null -> "This phone does not use ${o.where}: nobody in the room can be named as sharing it."
+                    o.usable && who == null -> "Your calls here can go through ${o.where}. Nobody in the room can be named as sharing it, and whoever runs it can see this phone's internet address when they do."
                     o.usable -> "Your calls here can go through ${o.where}. Whoever runs it can see this phone's internet address when they do."
-                    !graph.choosesCallServers && !graph.mayUseCallServerIfNotDeclined(host!!) -> "This phone does not use ${o.where}: only a parent or carer's call server is used here."
+                    !canChoose -> "This phone does not use ${o.where}. A child's phone uses only a call server one of their parents or carers shares."
+                    who == null -> "If you use ${o.where}, your calls can go through it, here and wherever else it is shared. Nobody in the room can be named as sharing it, and whoever runs it can see this phone's internet address when they do."
                     else -> "If you use ${o.where}, your calls can go through it, here and in other rooms, and whoever runs it can see this phone's internet address when they do."
                 }, style = MaterialTheme.typography.bodySmall)
             }
-            // An adult can say yes or stop; a child can stop using a guardian's, and take that back.
-            if (host != null && (graph.choosesCallServers || graph.mayUseCallServerIfNotDeclined(host)))
-                androidx.compose.material3.Switch(o.usable, { use -> graph.setUseCallServer(host, use) })
+            if (canChoose) androidx.compose.material3.Switch(o.usable, { use -> graph.setUseCallServer(o.choice, use) })
         }
     }
 }

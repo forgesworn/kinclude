@@ -100,6 +100,8 @@ fun KithMootChatScreen(graph: AppGraph, roomId: String, back: () -> Unit, call: 
             Text("This is a KithMoot room, not one of your family rooms: anyone with its link can join, and Kinclude's approvals and oversight do not apply here.",
                 Modifier.padding(horizontal = 16.dp, vertical = 8.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             if (v.reading) LiveCallCard(graph, room, names, startCall)
+            // Call servers shared here are chosen as in a family room: nothing is used before the person says so.
+            if (v.reading) Column(Modifier.padding(horizontal = 16.dp)) { SharedCallServers(graph, room, names) }
             when {
                 v.refused -> Text("The room did not let this phone in.", Modifier.padding(16.dp), color = MaterialTheme.colorScheme.error)
                 !v.reading -> Text("Waiting for the room to let this phone in…", Modifier.padding(16.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)

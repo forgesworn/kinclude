@@ -139,7 +139,7 @@ class SpryTest {
                      who: String = "aa".repeat(32)): Pair<RoomSpry, ByteArray> {
         val sk = Entropy.bytes(32)
         return RoomSpry(client, { pair }, roomId, sk, who, dev.forgesworn.kithmoot.crypto.Schnorr.publicKeyHex(sk), made, { chosen }, roster, { removed },
-            { published += it }, { node.clock }, mayUse = { host -> host != null && host in agreed }, onDropped = { dropped++ }) to sk
+            { published += it }, { node.clock }, mayUse = { host, _ -> host != null && host in agreed }, onDropped = { dropped++ }) to sk
     }
     /** The app's answer to the per-host check: the members whose call server the phone under test may use. */
     private val agreed = HashSet<String>()
@@ -322,7 +322,7 @@ class SpryTest {
         val sk = Entropy.bytes(32)
         chosen = true
         val kid = RoomSpry(client, { pair }, "66".repeat(32), sk, "bb".repeat(32), dev.forgesworn.kithmoot.crypto.Schnorr.publicKeyHex(sk), true, { chosen }, { rows },
-            { removed }, { published += it }, { node.clock }, mayUse = { false }, ownForCalls = { false })
+            { removed }, { published += it }, { node.clock }, mayUse = { _, _ -> false }, ownForCalls = { false })
         rows += SpryRosterRow("bb".repeat(32), "d1", kid.publicKey, false)
         val before = node.requests.size
         assertFalse("not shared, even in a room it made", kid.sharing())
@@ -333,7 +333,7 @@ class SpryTest {
 
         // A grant shared before the rule can still be removed.
         val earlier = RoomSpry(client, { pair }, "66".repeat(32), sk, "bb".repeat(32), kid.publicKey, true, { chosen }, { rows },
-            { removed }, { published += it }, { node.clock }, mayUse = { false })
+            { removed }, { published += it }, { node.clock }, mayUse = { _, _ -> false })
         earlier.maintain()
         assertEquals(1, node.grants.size)
         assertTrue(kid.stopSharing())
@@ -342,35 +342,49 @@ class SpryTest {
     }
 
     private val me = "aa".repeat(32); private val mum = "bb".repeat(32); private val friend = "cc".repeat(32)
-    private fun adult(relayOnly: Boolean, consented: Set<String> = emptySet(), declined: Set<String> = emptySet()) =
-        CallServerChooser(me, adult = true, guardians = emptySet(), relayOnly, consented, declined)
-    private fun child(relayOnly: Boolean, consented: Set<String> = emptySet(), declined: Set<String> = emptySet(), guardians: Set<String> = setOf(mum)) =
-        CallServerChooser(me, adult = false, guardians, relayOnly, consented, declined)
+    private fun adult(consented: Set<String> = emptySet(), declined: Set<String> = emptySet()) =
+        CallServerChooser(me, adult = true, guardians = emptySet(), consented, declined)
+    private fun child(consented: Set<String> = emptySet(), declined: Set<String> = emptySet(), guardians: Set<String> = setOf(mum)) =
+        CallServerChooser(me, adult = false, guardians, consented, declined)
+    private val at = "node.example.org"
 
-    @Test fun anAdultsPhoneFollowsKithMootsRule() {
-        assertTrue("relay-only off: used without asking", mayUseCallServer(adult(false), friend))
-        assertTrue(mayUseCallServer(adult(false), null))
-        assertFalse("relay-only on, not chosen", mayUseCallServer(adult(true), friend))
-        assertTrue("relay-only on, chosen", mayUseCallServer(adult(true, consented = setOf(friend)), friend))
-        assertFalse("a choice names one member, not another", mayUseCallServer(adult(true, consented = setOf(friend)), mum))
-        assertFalse("relay-only on, nobody can be named", mayUseCallServer(adult(true, consented = setOf(friend)), null))
+    @Test fun anAdultsPhoneAsksBeforeUsingAnyoneElsesServer() {
+        assertFalse("not chosen: not used", mayUseCallServer(adult(), friend, at))
+        assertTrue("its own person's: used", mayUseCallServer(adult(), me, at))
+        assertTrue("chosen: used", mayUseCallServer(adult(consented = setOf(friend)), friend, at))
+        assertFalse("a choice names one member, not another", mayUseCallServer(adult(consented = setOf(friend)), mum, at))
+        assertFalse("nobody named, not chosen", mayUseCallServer(adult(consented = setOf(friend)), null, at))
+        assertTrue("nobody named, the address chosen", mayUseCallServer(adult(consented = setOf("@$at")), null, at))
+        assertFalse("an address chosen is that address only", mayUseCallServer(adult(consented = setOf("@$at")), null, "other.example.org"))
+        assertEquals("@$at", callServerChoice(null, at))
+        assertEquals(friend, callServerChoice(friend, at))
     }
 
-    @Test fun stopUsingOverridesAConsentAndTheNoQuestionCase() {
-        assertFalse(mayUseCallServer(adult(true, consented = setOf(friend), declined = setOf(friend)), friend))
-        assertFalse(mayUseCallServer(adult(false, declined = setOf(friend)), friend))
-        assertTrue("and names only that member", mayUseCallServer(adult(false, declined = setOf(friend)), mum))
+    @Test fun stopUsingOverridesAConsent() {
+        assertFalse(mayUseCallServer(adult(consented = setOf(friend), declined = setOf(friend)), friend, at))
+        assertFalse(mayUseCallServer(adult(consented = setOf("@$at"), declined = setOf("@$at")), null, at))
+        assertTrue("and names only that member", mayUseCallServer(adult(consented = setOf(mum), declined = setOf(friend)), mum, at))
     }
 
     @Test fun aChildsPhoneUsesOnlyAGuardiansServer() {
-        for (relayOnly in listOf(false, true)) {
-            assertTrue("a guardian's, without asking", mayUseCallServer(child(relayOnly), mum))
-            assertFalse("nobody else's", mayUseCallServer(child(relayOnly), friend))
-            assertFalse("even if the child had somehow consented", mayUseCallServer(child(relayOnly, consented = setOf(friend)), friend))
-            assertFalse("nor one nobody can be named for", mayUseCallServer(child(relayOnly), null))
-            assertFalse("and not a guardian's the child stopped using", mayUseCallServer(child(relayOnly, declined = setOf(mum)), mum))
-            assertFalse("a child with no guardian uses none", mayUseCallServer(child(relayOnly, guardians = emptySet()), mum))
-        }
+        assertTrue("a guardian's, without asking", mayUseCallServer(child(), mum, at))
+        assertFalse("nobody else's", mayUseCallServer(child(), friend, at))
+        assertFalse("even if the child had somehow consented", mayUseCallServer(child(consented = setOf(friend)), friend, at))
+        assertFalse("nor one nobody can be named for", mayUseCallServer(child(consented = setOf("@$at")), null, at))
+        assertFalse("and not a guardian's the child stopped using", mayUseCallServer(child(declined = setOf(mum)), mum, at))
+        assertFalse("a child with no guardian uses none", mayUseCallServer(child(guardians = emptySet()), mum, at))
+    }
+
+    @Test fun aGuardiansOwnUnmarkedOfferBeatsAnotherMembersCopy() {
+        val offer = dev.forgesworn.kithmoot.protocol.SpryOffer("https://$at", "t1", 9_999_999_999)
+        fun d(who: String, relayed: Boolean = false) = dev.forgesworn.kithmoot.protocol.SpryDescriptor(offer.copy(relayed = relayed), who, 1,
+            kotlinx.serialization.json.JsonArray(emptyList()), kotlinx.serialization.json.JsonArray(emptyList()), who + "-phone")
+        val both = listOf(d(mum), d(friend))
+        assertEquals("KithMoot names nobody", null, spryOfferHost(both, offer.endpoint, offer.token))
+        assertEquals("a guardian among them is named", mum, kincludeOfferHost(both, offer.endpoint, offer.token, setOf(mum)))
+        assertEquals("on a phone with no guardians, nobody", null, kincludeOfferHost(both, offer.endpoint, offer.token, emptySet()))
+        assertEquals("two guardians, nobody", null, kincludeOfferHost(both, offer.endpoint, offer.token, setOf(mum, friend)))
+        assertEquals("a marked copy beside it changes nothing", mum, kincludeOfferHost(listOf(d(mum), d(friend, relayed = true)), offer.endpoint, offer.token, emptySet()))
     }
 
     @Test fun onlyAPhoneBothRecordsCallAnAdultsIsOne() {
@@ -381,19 +395,9 @@ class SpryTest {
 
     @Test fun aPhoneNotKnownToBeAnAdultsIsAChilds() {
         // The app passes adult = true only when the saved identity and the household both say so.
-        val unknown = CallServerChooser(me, adult = false, guardians = emptySet(), relayOnly = false, consented = setOf(friend), declined = emptySet())
-        assertFalse(mayUseCallServer(unknown, friend))
-        assertFalse(mayUseCallServer(unknown, null))
-    }
-
-    @Test fun theHostCheckIsKithMootsRule() {
-        val me = "aa".repeat(32); val them = "bb".repeat(32)
-        assertTrue("without relay-only the address shows anyway", memberRelayAllowed(false, me, them, emptySet()))
-        assertTrue(memberRelayAllowed(false, me, null, emptySet()))
-        assertFalse("with it, only after a choice naming them", memberRelayAllowed(true, me, them, emptySet()))
-        assertTrue(memberRelayAllowed(true, me, them, setOf(them)))
-        assertTrue("or when it is this person's own", memberRelayAllowed(true, me, me, emptySet()))
-        assertFalse("never one nobody can be named for", memberRelayAllowed(true, me, null, setOf(them)))
+        val unknown = CallServerChooser(me, adult = false, guardians = emptySet(), consented = setOf(friend), declined = emptySet())
+        assertFalse(mayUseCallServer(unknown, friend, at))
+        assertFalse(mayUseCallServer(unknown, null, at))
     }
 
     @Test fun turningSharingOffIsNotDoneUntilTheNodeConfirms() = runBlocking {
@@ -434,7 +438,7 @@ class SpryTest {
         val rows = ArrayList<SpryRosterRow>()
         val kept = MemoryRemovalOwed()
         fun fresh() = RoomSpry(client, { pair }, "aa".repeat(32), Entropy.bytes(32), mumPk, "dd".repeat(32), false, { chosen }, { rows }, { emptySet() },
-            { }, { node.clock }, mayUse = { false }, owed = kept)
+            { }, { node.clock }, mayUse = { _, _ -> false }, owed = kept)
         chosen = true; fresh().maintain(); chosen = false
         val token = node.grants.values.single().token
         node.down = true

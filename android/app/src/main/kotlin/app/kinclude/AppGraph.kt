@@ -358,7 +358,8 @@ class AppGraph(private val context: Context) {
                         override fun get() = prefs.getString("spry.owed.${room.roomId}", null)
                         override fun set(value: String?) { prefs.edit().apply { if (value == null) remove("spry.owed.${room.roomId}") else putString("spry.owed.${room.roomId}", value) }.apply() }
                     },
-                    ownForCalls = { !isChild })
+                    ownForCalls = { !isChild },
+                    guardians = { myGuardians })
                 c.watch()
             }
         }
@@ -397,11 +398,6 @@ class AppGraph(private val context: Context) {
     }
 
     /**
-     * The per-host check, in the shape of KithMoot's `mayUse`: whether this phone may use the
-     * call server the member [host] runs. The rule is [app.kinclude.core.mayUseCallServer];
-     * this hands it what the phone knows.
-     */
-    /**
      * This person's guardians, for every call-server decision: whoever the signed family
      * links say (they must both be signed, and an unlink ends them), as the rooms' own
      * rules read them. Not the pairing list, which an unlink does not change.
@@ -409,10 +405,15 @@ class AppGraph(private val context: Context) {
     private val myGuardians: Set<String>
         get() = _household.value?.let { h -> h.family.guardiansOf(h.me).toSet() } ?: emptySet()
 
-    fun mayUseCallServer(host: String?): Boolean {
+    /**
+     * The per-host check, in the shape of KithMoot's `mayUse`: whether this phone may use the
+     * call server at [where] that the member [host] shares. The rule is
+     * [app.kinclude.core.mayUseCallServer]; this hands it what the phone knows.
+     */
+    fun mayUseCallServer(host: String?, where: String): Boolean {
         val h = _household.value ?: return false
         return app.kinclude.core.mayUseCallServer(app.kinclude.core.CallServerChooser(h.me, !isChild, myGuardians,
-            relayOnly, hostChoices("spry.consent"), hostChoices("spry.declined")), host)
+            hostChoices("spry.consent"), hostChoices("spry.declined")), host, where)
     }
     /** Whether [host] would be usable but for the person's own "stop using": what lets a child take that back. */
     fun mayUseCallServerIfNotDeclined(host: String): Boolean =
@@ -429,11 +430,11 @@ class AppGraph(private val context: Context) {
         val next = (prefs.getStringSet(key, emptySet()) ?: emptySet()).toMutableSet().apply { if (on) add("$me:$host") else remove("$me:$host") }
         prefs.edit().putStringSet(key, next).apply()
     }
-    /** The person's choice about the server [host] runs: use it, or stop using it. */
-    fun setUseCallServer(host: String, use: Boolean) {
-        setHostChoice("spry.declined", host, !use)
-        if (use && !isChild) setHostChoice("spry.consent", host, true)
-        if (!use) setHostChoice("spry.consent", host, false)
+    /** The person's choice about a shared server, under its [app.kinclude.core.callServerChoice] key: use it, or stop using it. */
+    fun setUseCallServer(choice: String, use: Boolean) {
+        setHostChoice("spry.declined", choice, !use)
+        if (use && !isChild) setHostChoice("spry.consent", choice, true)
+        if (!use) setHostChoice("spry.consent", choice, false)
         changed()
     }
 

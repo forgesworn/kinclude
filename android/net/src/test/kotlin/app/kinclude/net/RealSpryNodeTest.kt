@@ -122,7 +122,7 @@ class RealSpryNodeTest {
     private fun room(pair: SpryPairing?, roomId: String, made: Boolean, who: String, rows: List<SpryRosterRow>, published: MutableList<SpryOffer>,
                      sk: ByteArray = Entropy.bytes(32)): RoomSpry {
         return RoomSpry(client, { pair }, roomId, sk, who, Schnorr.publicKeyHex(sk), made, { chosen }, { rows }, { emptySet() }, { published += it },
-            mayUse = { host -> host != null && host in allowed }, onDropped = { dropped++ })
+            mayUse = { host, _ -> host != null && host in allowed }, onDropped = { dropped++ })
     }
 
     /** A descriptor arriving from [device] of member [from], newer than anything that device sent before. */

@@ -373,7 +373,10 @@ fun spryPublicKey(deviceSk: ByteArray): String = SpryKey.publicKeyHex(deviceSk)
  * ([host], null when the room cannot name one), where it is ([where], a host
  * name), and whether this phone may use it now.
  */
-data class SharedCallServer(val host: String?, val where: String, val usable: Boolean)
+data class SharedCallServer(val host: String?, val where: String, val usable: Boolean) {
+    /** What the person's choice about it is kept under: [callServerChoice]. */
+    val choice: String get() = callServerChoice(host, where)
+}
 
 /**
  * The one participant whose devices' descriptors carry this offer unmarked,
@@ -388,17 +391,26 @@ fun spryOfferHost(descriptors: List<SpryDescriptor>, endpoint: String, token: St
         .map { it.participant }.toSet().singleOrNull()
 
 /**
- * Whether a device may use the call server the member [host] shares as their
- * own. Using one shows whoever runs it this device's internet address, and
- * that may be someone outside the call and the room. Without "Always relay
- * calls", yes, without asking; with it, only after a one-time choice naming
- * the member ([consented]), or when the host is this person. A server the
- * room cannot attribute to one member is not used.
- * KithMoot's `memberRelayAllowed`, unchanged, so both apps can take it from
- * one place later.
+ * What a person's choice about a shared call server is kept under: the
+ * member who shares it, or, when the room can name nobody, its address
+ * (`@` and the host name). The same key for "use" and "stop using", here and
+ * in every other room where that member or that address shares one.
  */
-fun memberRelayAllowed(relayOnly: Boolean, self: String, host: String?, consented: Set<String>): Boolean =
-    !relayOnly || host != null && (host == self || host in consented)
+fun callServerChoice(host: String?, where: String): String = host ?: "@$where"
+
+/**
+ * Who shares an offer, for a phone with [guardians]: as KithMoot names it
+ * ([spryOfferHost]); and when that names nobody because more than one person
+ * publishes it unmarked, a guardian of this phone's person among them, if
+ * exactly one. A guardian's own unmarked offer beats anyone else's copy of it.
+ * Decided by the owner, 15 December 2026.
+ */
+fun kincludeOfferHost(descriptors: List<SpryDescriptor>, endpoint: String, token: String, guardians: Set<String>): String? {
+    spryOfferHost(descriptors, endpoint, token)?.let { return it }
+    if (guardians.isEmpty()) return null
+    return descriptors.filter { it.offer.endpoint == endpoint && it.offer.token == token && !it.offer.relayed }
+        .map { it.participant }.toSet().filter { it in guardians }.singleOrNull()
+}
 
 /**
  * Where a room keeps a grant removal the node has not confirmed, as
@@ -431,10 +443,9 @@ data class CallServerChooser(
     val adult: Boolean,
     /** A child's own guardians. */
     val guardians: Set<String>,
-    val relayOnly: Boolean,
-    /** Host members the person chose to use, once each. */
+    /** What the person chose to use, once each: [callServerChoice] keys. */
     val consented: Set<String>,
-    /** Host members the person said to stop using. */
+    /** What the person said to stop using: [callServerChoice] keys. */
     val declined: Set<String>,
 )
 
@@ -459,20 +470,26 @@ fun knownAdult(identitySaysChild: Boolean?, householdSaysChild: Boolean?): Boole
 
 /**
  * Kinclude's answer to the per-host check: whether this phone may use the
- * call server the member [host] shares as their own (null: nobody can be named).
+ * call server at [where] that the member [host] shares as their own (null:
+ * nobody can be named). Whoever runs a server sees the internet address of
+ * every phone that uses it. Decided by the owner, 15 December 2026.
  *
- * - A host the person said to stop using is never used.
- * - An adult's phone: KithMoot's rule, [memberRelayAllowed].
- * - A child's phone: only a server one of its own guardians runs, without
- *   asking, whatever "Always relay calls" says and whatever was consented to.
- *   Anyone else's would need a guardian's approval of that host, which does
- *   not exist yet, so it is refused. The KithMoot maintainer's view of 14 December 2026, built
- *   here as the working rule. Not yet a decision with both names on it.
+ * - What the person said to stop using is never used.
+ * - An adult's phone: its own person's server, and otherwise only after a
+ *   one-time choice ([callServerChoice]: the member, or the address when
+ *   nobody can be named), whatever "Always relay calls" says. KithMoot uses
+ *   another member's server without asking when "Always relay calls" is off;
+ *   Kinclude always asks, in its own rooms and in KithMoot rooms alike.
+ * - A child's phone: only a server one of its own guardians shares (by the
+ *   signed family links), without asking, whatever "Always relay calls" says
+ *   and whatever was consented to. Nothing else, and none nobody can be
+ *   named for. A guardian approving another host does not exist.
  */
-fun mayUseCallServer(who: CallServerChooser, host: String?): Boolean {
-    if (host != null && host in who.declined) return false
+fun mayUseCallServer(who: CallServerChooser, host: String?, where: String): Boolean {
+    val choice = callServerChoice(host, where)
+    if (choice in who.declined) return false
     if (!who.adult) return host != null && host in who.guardians
-    return memberRelayAllowed(who.relayOnly, who.self, host, who.consented)
+    return host == who.self || choice in who.consented
 }
 
 /**
@@ -483,9 +500,9 @@ fun mayUseCallServer(who: CallServerChooser, host: String?): Boolean {
  * it made, or where its person chose to.
  *
  * A server another member shares is used only while [mayUse] says yes for
- * the member who runs it: the same per-host check as KithMoot's `mayUse`,
- * answered by the app. Its owner sees this phone's internet address, on every
- * login and as the relay. An offer this phone may not use is kept for the
+ * the member who shares it and where it is: the same place as KithMoot's
+ * `mayUse` check, answered by the app ([mayUseCallServer]). Whoever runs it
+ * sees this phone's internet address, on every login and as the relay. An offer this phone may not use is kept for the
  * screen and is never contacted. A second offer does not displace the one in
  * use.
  *
@@ -506,7 +523,7 @@ class RoomSpry(
     private val publishOffer: suspend (SpryOffer) -> Unit,
     private val now: () -> Long = { System.currentTimeMillis() / 1000 },
     /** Whether this phone may use the call server the member `host` runs (null: nobody can be named). */
-    private val mayUse: (host: String?) -> Boolean,
+    private val mayUse: (host: String?, where: String) -> Boolean,
     /** The node no longer knows this phone's pairing. */
     private val onDropped: () -> Unit = {},
     /** A grant removal the node has not yet confirmed, if any. */
@@ -517,6 +534,8 @@ class RoomSpry(
      * never used for a call, never put first, never shared.
      */
     private val ownForCalls: () -> Boolean = { true },
+    /** This phone's person's guardians, whose own unmarked offer names them even beside another's unmarked copy. */
+    private val guardians: () -> Set<String> = { emptySet() },
 ) {
     private val key = roomSpryKey(deviceSk)
     val publicKey: String = spryPublicKey(deviceSk)
@@ -560,15 +579,17 @@ class RoomSpry(
         offers.entries.removeAll { it.value.first.participant in gone || it.value.first.offer.expiresAt <= t }
         val all = offers.values.map { it.first }
         all.map { it.offer }.filter { it.token !in withdrawn && it.token != own?.token }.distinctBy(::id)
-            .map { it to spryOfferHost(all, it.endpoint, it.token) }
+            .map { it to kincludeOfferHost(all, it.endpoint, it.token, guardians()) }
     }
 
     /** The servers shared here, for the screen. */
-    fun offered(): List<SharedCallServer> = live().map { (o, host) -> SharedCallServer(host, java.net.URI(o.endpoint).host, mayUse(host)) }
+    fun offered(): List<SharedCallServer> = live().map { (o, host) -> SharedCallServer(host, where(o), mayUse(host, where(o))) }
+
+    private fun where(o: SpryOffer): String = java.net.URI(o.endpoint).host
 
     /** The one shared offer this phone uses: the one already in use while it stands, else the first it may use. */
     private fun shared(): SpryOffer? {
-        val usable = live().filter { (_, host) -> mayUse(host) }.map { it.first }
+        val usable = live().filter { (o, host) -> mayUse(host, where(o)) }.map { it.first }
         val pick = usable.firstOrNull { id(it) == using } ?: usable.firstOrNull()
         using = pick?.let(::id)
         return pick

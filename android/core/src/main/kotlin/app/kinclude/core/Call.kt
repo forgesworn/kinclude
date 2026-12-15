@@ -403,7 +403,9 @@ class RoomCall(
             val trouble = spry?.problem
             if (relayOnly() && !relays) throw CallException(
                 (trouble ?: "This phone has no call server that can relay a call.") + " \"Always relay calls\" is on, so the call was not started.")
-            notice = if (!relays && trouble != null) "$trouble This call goes directly between the phones, so each can see the other's internet address." else null
+            // Said whenever "Always relay calls" is off, not only after a failure: the call may go directly. Decided by the owner, 15 December 2026.
+            notice = if (relayOnly()) null else listOfNotNull(trouble?.takeIf { !relays },
+                "\"Always relay calls\" is off, so this call can go directly between the phones, and each can then see the other's internet address.").joinToString(" ")
             local = env.startLocal(withVideo)
             video = withVideo
             // A roster only just held has not heard anyone yet: give it a moment.
