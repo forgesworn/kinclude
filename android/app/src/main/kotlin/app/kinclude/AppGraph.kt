@@ -382,14 +382,22 @@ class AppGraph(private val context: Context) {
      * call server the member [host] runs. The rule is [app.kinclude.core.mayUseCallServer];
      * this hands it what the phone knows.
      */
+    /**
+     * This person's guardians, for every call-server decision: whoever the signed family
+     * links say (they must both be signed, and an unlink ends them), as the rooms' own
+     * rules read them. Not the pairing list, which an unlink does not change.
+     */
+    private val myGuardians: Set<String>
+        get() = _household.value?.let { h -> h.family.guardiansOf(h.me).toSet() } ?: emptySet()
+
     fun mayUseCallServer(host: String?): Boolean {
         val h = _household.value ?: return false
-        return app.kinclude.core.mayUseCallServer(app.kinclude.core.CallServerChooser(h.me, !isChild, h.data.guardians.map { it.pk }.toSet(),
+        return app.kinclude.core.mayUseCallServer(app.kinclude.core.CallServerChooser(h.me, !isChild, myGuardians,
             relayOnly, hostChoices("spry.consent"), hostChoices("spry.declined")), host)
     }
     /** Whether [host] would be usable but for the person's own "stop using": what lets a child take that back. */
     fun mayUseCallServerIfNotDeclined(host: String): Boolean =
-        _household.value?.let { h -> if (isChild) h.data.guardians.any { it.pk == host } else true } == true
+        _household.value != null && (!isChild || host in myGuardians)
     /** Whether the person on this phone can say yes to a host: an adult can; a child can only say no. */
     val choosesCallServers: Boolean get() = !isChild
     /** Kept on this phone only, each entry `<me>:<host>` as KithMoot's consent list is. */
