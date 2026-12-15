@@ -43,6 +43,10 @@ import java.util.concurrent.atomic.AtomicLong
  * - **Sign-in (NIP-42):** when a relay sends a challenge and [auth] is given,
  *   the pool signs in, then asks again for whatever the relay refused with
  *   "auth-required:". A private family relay needs this; public relays never ask.
+ * - **Slowing down:** a relay that refuses an event for its pace ("rate-limited:",
+ *   "blocked:", or a "banned" message) is sent no events for a while
+ *   ([RelayBackOff]), unless every relay that is up did; it is still read from. Every pool in the app shares one
+ *   record, since a relay judges the phone's address, not one connection.
  */
 class RelayPool(
     private val urls: List<String>,
@@ -53,6 +57,8 @@ class RelayPool(
     private val log: (String) -> Unit = { println("KincludeRelay: $it") },
     /** Signs a NIP-42 sign-in (kind 22242) for a relay's challenge; null never signs in. */
     private val auth: (suspend (relay: String, challenge: String) -> NostrEvent)? = null,
+    /** Relays that asked this phone to slow down: shared by every pool unless a test gives its own. */
+    private val backOff: RelayBackOff = RelayBackOff.shared,
 ) : RelayTransport {
     /** Log every subscription and event too, for chasing delivery problems on a phone. */
     @Volatile var verbose = System.getProperty("kinclude.relay.verbose") == "true"
@@ -153,9 +159,10 @@ class RelayPool(
                     val why = msg.getOrNull(3)?.jsonPrimitive?.content ?: ""
                     when {
                         id == authId -> { authId = null; if (ok) signedIn(webSocket) else log("$url refused the sign-in: $why") }
-                        ok -> pendingOk[id]?.complete(true)
+                        ok -> { backOff.accepted(url); pendingOk[id]?.complete(true) }
                         else -> {
                             log("$url refused $id: $why")
+                            backOff.refused(url, why)?.let { log("$url asked this phone to slow down: no events sent to it for ${it / 1000}s") }
                             // A private relay judges an event sent before sign-in on its author alone, whatever
                             // reason it gives: anything it refused then is tried again once signed in.
                             if (auth != null && !authed && (challenged || why.startsWith("auth-required:"))) pendingFrames[id]?.let { hold(id, it) }
@@ -197,9 +204,12 @@ class RelayPool(
         pendingFrames[event.id] = frame
         try {
             val accepted = withTimeoutOrNull(publishTimeoutMs) {
-                // A relay still connecting is waited for, briefly, rather than skipped.
+                // A relay still connecting is waited for, briefly, rather than skipped. One that asked
+                // this phone to slow down is left alone, as each event sent to it counts against it,
+                // unless every relay that is up did: then they are all tried, so nothing is held back.
                 while (connections.values.none { it.up }) delay(50)
-                connections.values.filter { it.up }.forEach { it.socket?.send(frame) }
+                val up = connections.values.filter { it.up }
+                up.filter { !backOff.quiet(it.url) }.ifEmpty { up }.forEach { it.socket?.send(frame) }
                 ack.await()
             }
             if (accepted != true) throw RelayRefused("No relay accepted the event.")
@@ -230,3 +240,57 @@ class RelayPool(
 }
 
 class RelayRefused(message: String) : IllegalStateException(message)
+
+/**
+ * Relays that refused an event for its pace. Such a relay is sent no events
+ * until its time is up: [RATE_LIMITED_MS] for "rate-limited:", [BANNED_MS] for
+ * "blocked:" or a ban, doubling each time it happens again, up to [MAX_MS]. Refusals of events
+ * already on their way when it went quiet do not count again. An event it
+ * accepts after that resets the count.
+ */
+class RelayBackOff(private val now: () -> Long = System::currentTimeMillis) {
+    private class State { @Volatile var until = 0L; var strikes = 0 }
+    private val states = ConcurrentHashMap<String, State>()
+
+    private fun key(url: String) = url.trimEnd('/')
+
+    /** Whether [url] is to be sent no events at the moment. */
+    fun quiet(url: String): Boolean = (states[key(url)]?.until ?: 0L) > now()
+
+    /** [url] refused an event because [why]: how long it is now left alone, or null if that changes nothing. */
+    fun refused(url: String, why: String): Long? {
+        val base = waitFor(why) ?: return null
+        val s = states.getOrPut(key(url)) { State() }
+        synchronized(s) {
+            val t = now()
+            if (s.until > t) return null
+            val wait = minOf(MAX_MS, base shl minOf(s.strikes, 8))
+            s.strikes++
+            s.until = t + wait
+            return wait
+        }
+    }
+
+    /** [url] accepted an event. */
+    fun accepted(url: String) {
+        val s = states[key(url)] ?: return
+        synchronized(s) { if (s.until <= now()) s.strikes = 0 }
+    }
+
+    companion object {
+        val shared = RelayBackOff()
+        const val RATE_LIMITED_MS = 60_000L
+        const val BANNED_MS = 15 * 60_000L
+        const val MAX_MS = 60 * 60_000L
+
+        /** How long a refusal for [why] keeps a relay quiet at first, or null when it is not about pace. */
+        fun waitFor(why: String): Long? {
+            val w = why.lowercase()
+            return when {
+                w.startsWith("rate-limited:") -> RATE_LIMITED_MS
+                w.startsWith("blocked:") || "banned" in w -> BANNED_MS
+                else -> null
+            }
+        }
+    }
+}

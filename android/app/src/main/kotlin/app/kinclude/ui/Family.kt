@@ -71,7 +71,7 @@ fun FamilyTab(graph: AppGraph, h: Household) {
     val data = remember(tick) { h.data }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
         if (data.child) ChildFamily(graph, h, data, names) else GuardianFamily(graph, h, data, names)
-        if (!h.data.child) People(graph, h)
+        if (!data.child) People(graph, h, data.contacts)
         ThisPhone(graph, h)
     }
 }
@@ -233,7 +233,7 @@ private fun PairDialog(graph: AppGraph, h: Household, close: () -> Unit) {
 }
 
 @Composable
-private fun People(graph: AppGraph, h: Household) {
+private fun People(graph: AppGraph, h: Household, contacts: List<Contact>) {
     var key by remember { mutableStateOf("") }
     var name by remember { mutableStateOf("") }
     var kin by remember { mutableStateOf(true) }
@@ -241,7 +241,9 @@ private fun People(graph: AppGraph, h: Household) {
     Section("People you know")
     Text("Only people here can invite you, and only they can be invited by you. With My Signet this list will be the kin and kith you have met.",
         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-    h.data.contacts.forEach { c ->
+    // From the tick's copy of the household, not h.data: a list read here would not redraw on Add,
+    // since only the form below reads the state that Add changes.
+    contacts.forEach { c ->
         Row(verticalAlignment = Alignment.CenterVertically) {
             Avatar(c.name ?: c.pk.take(2), 36.dp)
             Text(c.name ?: Npub.encode(c.pk).take(16) + "…", Modifier.weight(1f).padding(start = 12.dp))

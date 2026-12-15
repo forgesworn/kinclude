@@ -64,6 +64,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.kinclude.AppGraph
+import app.kinclude.Place
+import app.kinclude.placeIn
 import app.kinclude.core.Household
 import app.kinclude.core.KincludeRoom
 import app.kinclude.core.MemberRole
@@ -104,6 +106,11 @@ fun ChatScreen(graph: AppGraph, roomId: String, back: () -> Unit, call: () -> Un
     }
 
     val left by graph.roomsLeft.collectAsStateWithLifecycle()
+    // Leaving waits on the room's creator to remove you; until its signed state says so, a leave
+    // sent from this phone closes the room here.
+    val closedHere by graph.roomsClosedHere.collectAsStateWithLifecycle()
+    val place = placeIn(v.removed, v.role == MemberRole.GUARDIAN, roomId in closedHere)
+    val here = place == Place.IN
     val startCall = rememberCall(graph, room, onStarted = call)
     // While the room is on screen, with Kinclude in front, this phone is here, as a KithMoot phone sees it.
     androidx.lifecycle.compose.LifecycleResumeEffect(roomId) {
@@ -120,13 +127,13 @@ fun ChatScreen(graph: AppGraph, roomId: String, back: () -> Unit, call: () -> Un
                         Avatar(v.name, 36.dp)
                         Column(Modifier.padding(start = 10.dp)) {
                             Text(v.name, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Text(list(v.state?.members?.map { names(it.pk) } ?: emptyList()), style = MaterialTheme.typography.labelSmall,
+                            Text(list(v.state?.members?.filter { here || it.pk != h.me }?.map { names(it.pk) } ?: emptyList()), style = MaterialTheme.typography.labelSmall,
                                 maxLines = 1, overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                     }
                 },
                 actions = {
-                    if (v.reading) {
+                    if (v.reading && here) {
                         // Calls start only from a phone with its own call (TURN) server: without one too many
                         // never connect. Anyone can still join a call someone else started.
                         if (roomId !in left && graph.canStartCall(room)) {
@@ -138,7 +145,7 @@ fun ChatScreen(graph: AppGraph, roomId: String, back: () -> Unit, call: () -> Un
             )
         },
         bottomBar = {
-            if (v.reading) Composer(text, { text = it }) {
+            if (v.reading && here) Composer(text, { text = it }) {
                 val t = text.trim()
                 if (t.isNotEmpty()) scope.launch { runCatching { room.send(t) }; text = ""; graph.changed() }
             }
@@ -162,19 +169,23 @@ fun ChatScreen(graph: AppGraph, roomId: String, back: () -> Unit, call: () -> Un
             if (v.openable.isNotEmpty()) EmergencyCard(v.openable.first(), names) { reason ->
                 scope.launch { runCatching { room.openInEmergency(v.openable.first(), reason) }; graph.changed() }
             }
-            if (!v.reading && !v.removed && v.openable.isEmpty()) Text(
+            if (!v.reading && here && v.openable.isEmpty()) Text(
                 if (v.role == MemberRole.GUARDIAN) "You are listed here as a guardian, and cannot read this room at the moment."
                 else "Waiting to be let in. Everyone the room needed has to agree first.",
                 Modifier.padding(16.dp), color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            if (v.removed && v.role != MemberRole.GUARDIAN) Notice("You are no longer in this room.")
-            for (p in v.proposals) if (room.approvalsToSign(p.invitee).isNotEmpty()) ActionCard(
+            when (place) {
+                Place.REMOVED -> Notice("You are no longer in this room.")
+                Place.LEFT_HERE -> Notice("You have left this room. The others will see you go once the person who made it is next online.")
+                Place.IN -> {}
+            }
+            if (here) for (p in v.proposals) if (room.approvalsToSign(p.invitee).isNotEmpty()) ActionCard(
                 "${names(p.by)} would like to invite ${p.name ?: names(p.invitee)}.", "Approve",
             ) { scope.launch { room.approve(p.invitee); graph.changed() } }
             Timeline(timeline(v, h, names), h.me, names, Modifier.weight(1f))
         }
     }
-    if (people) PeopleSheet(graph, h, room, v, names) { people = false }
+    if (people) PeopleSheet(graph, h, room, v, here, names) { people = false }
 }
 
 private fun timeline(v: RoomView, h: Household, names: (String) -> String): List<Line> {
@@ -314,7 +325,7 @@ private fun EmergencyCard(child: String, names: (String) -> String, open: (Strin
 
 /** Who is in the room, adding people, leaving. */
 @Composable
-private fun PeopleSheet(graph: AppGraph, h: Household, room: KincludeRoom, v: RoomView, names: (String) -> String, close: () -> Unit) {
+private fun PeopleSheet(graph: AppGraph, h: Household, room: KincludeRoom, v: RoomView, here: Boolean, names: (String) -> String, close: () -> Unit) {
     val scope = rememberCoroutineScope()
     val s = v.state
     val inRoom = s?.members?.map { it.pk }?.toSet() ?: emptySet()
@@ -356,8 +367,8 @@ private fun PeopleSheet(graph: AppGraph, h: Household, room: KincludeRoom, v: Ro
                     HorizontalDivider()
                     ShareCallServer(graph, room)
                 }
-                if (v.reading) SharedCallServers(graph, room, names)
-                if (v.role == MemberRole.ADULT) {
+                if (v.reading && here) SharedCallServers(graph, room, names)
+                if (here && v.role == MemberRole.ADULT) {
                     HorizontalDivider()
                     Text("Invite", style = MaterialTheme.typography.titleSmall)
                     Text("Everyone already here has to agree, and a child's guardian with them.", style = MaterialTheme.typography.bodySmall)
@@ -369,9 +380,9 @@ private fun PeopleSheet(graph: AppGraph, h: Household, room: KincludeRoom, v: Ro
                     }
                     if (h.data.children.isEmpty() && h.data.contacts.isEmpty()) Text("Pair with a child, or add people you know, in the Family tab first.", style = MaterialTheme.typography.bodySmall)
                 }
-                if (v.creator != h.me && v.role != null && v.role != MemberRole.GUARDIAN) {
+                if (here && v.creator != h.me && v.role != null && v.role != MemberRole.GUARDIAN) {
                     Spacer(Modifier.size(4.dp))
-                    TextButton({ scope.launch { if (graph.leaveRoom(room.roomId) { room.remove(h.me) }) close() } }, colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) { Text("Leave this room") }
+                    TextButton({ scope.launch { if (runCatching { graph.leaveRoom(room.roomId, memberSince = v.state?.member(h.me)?.at ?: 0) { room.remove(h.me) } }.getOrDefault(false)) close() } }, colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) { Text("Leave this room") }
                 }
             }
         },

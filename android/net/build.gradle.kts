@@ -25,6 +25,7 @@ dependencies {
     implementation(libs.kotlinx.serialization.json)
     testRuntimeOnly(libs.secp256k1.jni.jvm)
     testImplementation(libs.junit)
+    testImplementation(libs.okhttp.mockwebserver)
 }
 
 tasks.test {

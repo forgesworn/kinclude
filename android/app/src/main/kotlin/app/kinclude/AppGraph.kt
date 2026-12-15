@@ -20,6 +20,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
 /**
@@ -46,8 +47,12 @@ class AppGraph(private val context: Context) {
             delay(400)
             val h = _household.value ?: return@launch
             runCatching {
-                notifier.check(h, h.rooms.mapValues { it.value.view() }, { id ->
-                    !roomCalls.allowed(id) || roomCalls[id]?.let { it.status != RoomCall.Status.IDLE } == true
+                val views = h.rooms.mapValues { it.value.view() }
+                // A room left here is closed until its signed state removes this person or lets them back in.
+                views.forEach { (id, v) -> v.state?.let { s -> leftHere.settle(id, v.removed, s.member(h.me)?.at) } }
+                // No notifications from a room left here.
+                notifier.check(h, views.filterKeys { it !in leftHere }, { id ->
+                    !callsAllowed(id) || roomCalls[id]?.let { it.status != RoomCall.Status.IDLE } == true
                 }, System.currentTimeMillis() / 1000)
             }
         }
@@ -163,6 +168,10 @@ class AppGraph(private val context: Context) {
         get() = prefs.getBoolean("relayOnly", false)
         set(value) { prefs.edit().putBoolean("relayOnly", value).apply(); calls.relayOnly = value }
     private val roomCalls = app.kinclude.core.RoomCalls()
+    /** Rooms left from this phone, kept through a restart: see [LeftHere]. */
+    private val leftHere = LeftHere({ prefs.getString(LeftHere.KEY, null) }) { v ->
+        prefs.edit().apply { if (v == null) remove(LeftHere.KEY) else putString(LeftHere.KEY, v) }.apply()
+    }
 
     fun start() {
         scope.launch {
@@ -339,6 +348,7 @@ class AppGraph(private val context: Context) {
         pairingOffer?.cancel?.invoke(); pairingOffer = null
         roomCalls.snapshot().values.forEach { c -> scope.launch { c.close() } }
         roomCalls.clear()
+        leftHere.clear()
         _household.value?.close()
         KincludeService.stop(context)
         pool?.close()
@@ -354,7 +364,7 @@ class AppGraph(private val context: Context) {
     }
 
     fun callFor(room: app.kinclude.core.CallRoom): RoomCall? =
-        roomCalls.getOrCreate(room.roomId) {
+        if (room.roomId in leftHere) null else roomCalls.getOrCreate(room.roomId) {
             RoomCall(room, calls, callIceServers.map { WebRtcCalls.ice(it) }, onChange = { changed() }).also { c ->
                 c.relayOnly = { relayOnly }
                 val ctx = room.callContext()
@@ -376,8 +386,13 @@ class AppGraph(private val context: Context) {
             }
         }
 
-    val roomsLeft get() = roomCalls.left
-    fun callsAllowed(roomId: String) = roomCalls.allowed(roomId)
+    /** Rooms this phone has left, for calls: in this run, and those left here kept through a restart. */
+    val roomsLeft: StateFlow<Set<String>> = kotlinx.coroutines.flow.combine(roomCalls.left, leftHere.rooms) { a, b -> a + b }
+        .stateIn(scope, kotlinx.coroutines.flow.SharingStarted.Eagerly, emptySet())
+    fun callsAllowed(roomId: String) = roomCalls.allowed(roomId) && roomId !in leftHere
+
+    /** Rooms whose removal request this phone sent, until the signed state settles it: their chat is closed here. */
+    val roomsClosedHere: StateFlow<Set<String>> get() = leftHere.rooms
 
     // The request may outlive the screen. Only a successful disk write allows it to start.
     private suspend fun persistRemoval(key: String, value: String?) = kotlinx.coroutines.withContext(Dispatchers.IO) {
@@ -402,7 +417,7 @@ class AppGraph(private val context: Context) {
      * grant is asked for in that room. Nothing is asked when this phone never held a grant
      * there. Runs to the end even when the screen that asked is closed. Decided 15 December 2026.
      */
-    suspend fun leaveRoom(roomId: String, depart: suspend () -> Unit): Boolean =
+    suspend fun leaveRoom(roomId: String, memberSince: Long? = null, depart: suspend () -> Unit): Boolean =
         kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
             val c = roomCalls.leave(roomId)
             changed()
@@ -421,7 +436,14 @@ class AppGraph(private val context: Context) {
             }
             prefs.edit().remove("spry.share.$roomId").remove("spry.owed.$roomId").remove("spry.held.$roomId").apply()
             if (pair != null && entry != null) scope.launch { runCatching { leftRooms.settle(pair) } }
-            depart()
+            if (runCatching { depart() }.isFailure) {
+                android.widget.Toast.makeText(context, "Leaving didn’t go through: the request could not be sent. Please try again.", android.widget.Toast.LENGTH_LONG).show()
+                changed()
+                return@withContext false
+            }
+            // Only the room's creator can remove a member, and may be offline for days: once the
+            // request is out, close the room here rather than wait for its signed state to say so.
+            if (memberSince != null) leftHere.add(roomId, memberSince)
             changed()
             true
         }

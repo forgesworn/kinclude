@@ -26,7 +26,8 @@ class CallTest {
         override fun stop() {}
     }
 
-    private inner class FakePc(var servers: List<IceServer>) : PeerConnectionPort {
+    private inner class FakePc(var servers: List<IceServer>, val hangOffers: Boolean = false) : PeerConnectionPort {
+        private val closing = CompletableDeferred<Unit>()
         /** What this phone would send, and what its last offer or answer said it sends. */
         var attached: FakeLocal? = null
         var committed: FakeLocal? = null
@@ -34,30 +35,40 @@ class CallTest {
         override fun attach(local: LocalMedia?) { attached = local as FakeLocal? }
         val id = "pc${ids.incrementAndGet()}"
         var other: FakePc? = null
-        override var signaling = "stable"
+        /** Closed, as WebRTC frees a connection; anything asked of it after that would crash a phone. */
+        var closed = false
+        var usedAfterClose = 0
+        private fun use() { if (closed) usedAfterClose++ }
+        private var sig = "stable"
+        override var signaling: String get() { use(); return sig } set(v) { sig = v }
         var restarts = 0
-        override fun setIceServers(servers: List<IceServer>) { this.servers = servers }
-        override fun restartIce() { restarts++ }
+        override fun setIceServers(servers: List<IceServer>) { use(); this.servers = servers }
+        override fun restartIce() { use(); restarts++ }
         var rollbacks = 0
-        override suspend fun rollback() { signaling = "stable"; rollbacks++ }
+        override suspend fun rollback() { use(); signaling = "stable"; rollbacks++ }
         override var hasRemote = false
         override var remoteSdp: String? = null
-        override var state = "new"
+        private var st = "new"
+        override var state: String get() { use(); return st } set(v) { st = v }
         override var onIceCandidate: ((String) -> Unit)? = null
         override var onRemoteMedia: ((Any?) -> Unit)? = null
         override var onStateChange: (() -> Unit)? = null
         init { registry[id] = this }
         // Like real ones, each description differs (an ICE restart brings new credentials).
         private var made = 0
-        override suspend fun createOffer(): String { committed = attached; return "offer:$id:${made++}" }
-        override suspend fun createAnswer(): String { committed = attached; return "answer:$id:${made++}" }
+        override suspend fun createOffer(): String { use(); committed = attached; return "offer:$id:${made++}" }
+        override suspend fun createAnswer(): String { use(); committed = attached; return "answer:$id:${made++}" }
         var onNextOffer: (suspend () -> Unit)? = null
         override suspend fun setLocal(type: String, sdp: String) {
+            use()
+            // As WebRTC does: an offer still being set when the connection closes fails.
+            if (hangOffers && type == "offer") { closing.await(); throw IllegalStateException("closed") }
             signaling = if (type == "offer") "have-local-offer" else "stable"
             if (type == "offer") onNextOffer?.let { onNextOffer = null; it() }
             onIceCandidate?.invoke("{\"candidate\":\"cand:$id\"}")
         }
         override suspend fun setRemote(type: String, sdp: String) {
+            use()
             check(type != "answer" || signaling == "have-local-offer") { "an answer with no offer out" }
             check(type != "offer" || signaling == "stable") { "an offer while one of ours is out" }
             signaling = if (type == "offer") "have-remote-offer" else "stable"
@@ -66,25 +77,25 @@ class CallTest {
             other = registry.getValue(sdp.split(':')[1])
             if (type == "answer") { link(); other!!.link() }
         }
-        override suspend fun addIceCandidate(json: String) {}
+        override suspend fun addIceCandidate(json: String) { use() }
         /** Connected once an answer lands; media flows only while both ends' descriptions send it. */
         fun link() {
             val o = other!!
             val media = if (committed != null && o.committed != null) o.committed!!.owner else null
             if (media != shown) { shown = media; onRemoteMedia?.invoke(media) }
-            if (state == "connected") return
+            if (st == "connected") return
             state = "connected"
             onStateChange?.invoke()
         }
-        override fun close() { state = "closed" }
+        override fun close() { closed = true; state = "closed"; closing.complete(Unit) }
     }
 
-    private inner class FakeEnv(val owner: String) : CallEnvironment {
+    private inner class FakeEnv(val owner: String, val hangOffers: Boolean = false) : CallEnvironment {
         val asked = ArrayList<Boolean>()
         override suspend fun startLocal(video: Boolean): LocalMedia { asked += video; return FakeLocal(owner) }
         val pcs = ArrayList<FakePc>()
         override fun createPeerConnection(iceServers: List<IceServer>, local: LocalMedia?): PeerConnectionPort =
-            FakePc(iceServers).also { it.attach(local); pcs += it }
+            FakePc(iceServers, hangOffers).also { it.attach(local); pcs += it }
     }
 
     private fun call(room: CallRoom, env: CallEnvironment, servers: List<IceServer> = emptyList(), heartbeatMs: Long = 30_000) =
@@ -228,6 +239,50 @@ class CallTest {
         assertEquals(listOf("Dad"), connectedTo(samCall))
         assertEquals(listOf("Sam"), connectedTo(dadCall))
         samCall.close(); dadCall.close(); h.close()
+    }
+
+    @Test fun anOfferInFlightWhenItsConnectionClosesLeavesTheConnectionAlone() = runBlocking {
+        val h = household(Tier.FIRST_MESSAGES)
+        val samEnv = FakeEnv("Sam"); val dadEnv = FakeEnv("Dad")
+        val samCall = call(h.samRoom, samEnv)
+        val dadCall = call(h.dadRoom, dadEnv)
+        samCall.join(withVideo = false); settle(h)
+        dadCall.join(withVideo = false); both(h, samCall, dadCall)
+        settle(h)
+        val sams = samEnv.pcs.single()
+        // Sam's offer is part-way through being set when Sam leaves, and with no room
+        // screen open the connection closes, as on the phone that crashed.
+        val paused = CompletableDeferred<Unit>(); val go = CompletableDeferred<Unit>()
+        sams.onNextOffer = { paused.complete(Unit); go.await() }
+        val renewing = launch { samCall.updateIceServers(listOf(IceServer("turn:node.example:3478", "1300:a", "y"))) }
+        withTimeout(5_000) { paused.await() }
+        samCall.leave()
+        assertTrue("leaving closed the connection", sams.closed)
+        go.complete(Unit)
+        withTimeout(5_000) { renewing.join() }
+        delay(1_500) // past the first time an unanswered offer is sent again
+        assertEquals("nothing touched the closed connection", 0, sams.usedAfterClose)
+        samCall.close(); dadCall.close(); h.close()
+    }
+
+    @Test fun aConnectionThatFailsAsItClosesDoesNotStopTheApp() = runBlocking {
+        val escaped = java.util.Collections.synchronizedList(ArrayList<Throwable>())
+        val before = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { _, t -> escaped += t }
+        try {
+            val h = household(Tier.FIRST_MESSAGES)
+            val samEnv = FakeEnv("Sam", hangOffers = true); val dadEnv = FakeEnv("Dad", hangOffers = true)
+            val samCall = call(h.samRoom, samEnv)
+            val dadCall = call(h.dadRoom, dadEnv)
+            samCall.join(withVideo = false); settle(h)
+            dadCall.join(withVideo = false); settle(h)
+            delay(500) // the polite side's own offer is pending too
+            assertTrue("an offer is waiting", samEnv.pcs.isNotEmpty() && dadEnv.pcs.isNotEmpty())
+            samCall.leave(); dadCall.leave(); settle(h); delay(200)
+            assertTrue("the connections closed", (samEnv.pcs + dadEnv.pcs).all { it.closed })
+            assertEquals("nothing escaped to stop the app", emptyList<Throwable>(), escaped.toList())
+            samCall.close(); dadCall.close(); h.close()
+        } finally { Thread.setDefaultUncaughtExceptionHandler(before) }
     }
 
     @Test fun nearlyGrownGuardianCannotJoin() = runBlocking {
