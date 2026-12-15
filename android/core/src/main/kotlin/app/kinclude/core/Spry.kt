@@ -50,6 +50,7 @@ class SpryException(val status: Int, message: String = SPRY_HINT) : Exception(me
 
 const val SPRY_HINT = "Your call server could not be reached. Check the pairing and try again."
 const val SPRY_DROPPED = "Your call server no longer knows this phone. Unpair, then pair again with a new link."
+const val SPRY_REMOVAL_OWED = "Your call server has not yet confirmed that the others' access here has ended. Kinclude will ask again."
 const val SPRY_SHARED_UNAVAILABLE = "The call server shared in this room is not available right now."
 private val CODE = Regex("^[A-Za-z0-9_-]{43}$")
 private val KEY = Regex("^[0-9a-f]{64}$")
@@ -390,6 +391,27 @@ fun memberRelayAllowed(relayOnly: Boolean, self: String, host: String?, consente
     !relayOnly || host != null && (host == self || host in consented)
 
 /**
+ * Where a room keeps a grant removal the node has not confirmed, as
+ * `<pairing id>:<grant token>`, so it outlives a restart. The token is empty
+ * when the phone could not learn it (the node could not be asked for the
+ * room's grant); the grant is then asked for and removed when the node answers. Until it is
+ * settled the phone asks for no new grant in that room: the node would renew
+ * the same grant in place, for 30 days, with the other members' keys still
+ * on it.
+ */
+interface SpryRemovalOwed {
+    fun get(): String?
+    fun set(value: String?)
+}
+
+/** A removal owed kept in memory only: for tests, and for a room with nowhere to keep it. */
+class MemoryRemovalOwed : SpryRemovalOwed {
+    @Volatile private var value: String? = null
+    override fun get() = value
+    override fun set(value: String?) { this.value = value }
+}
+
+/**
  * Who is asking the per-host check, as the phone knows them. [adult] is true
  * only for a phone known to be an adult's: one whose kind is unknown,
  * unreadable or disputed is a child's, which is the side that fails safe.
@@ -467,6 +489,8 @@ class RoomSpry(
     private val mayUse: (host: String?) -> Boolean,
     /** The node no longer knows this phone's pairing. */
     private val onDropped: () -> Unit = {},
+    /** A grant removal the node has not yet confirmed, if any. */
+    private val owed: SpryRemovalOwed = MemoryRemovalOwed(),
 ) {
     private val key = roomSpryKey(deviceSk)
     val publicKey: String = spryPublicKey(deviceSk)
@@ -520,8 +544,34 @@ class RoomSpry(
      *  shares, published. Called when the room opens and its roster changes. */
     suspend fun maintain() = lock.withLock { maintainLocked() }
 
+    /** Whether stopping sharing here is still waiting for the node to confirm. */
+    fun removalOwed(): Boolean = owed.get() != null
+
+    /**
+     * Settle a removal owed before anything else is asked of the node. True when
+     * none is owed or it is now done; false while the node still has not
+     * confirmed, and then no new grant may be asked for.
+     */
+    private suspend fun settleOwed(pair: SpryPairing): Boolean {
+        val entry = owed.get() ?: return true
+        val id = entry.substringBefore(':'); var token = entry.substringAfter(':')
+        // A removal owed under another pairing went with that pairing.
+        if (id != pair.id) { owed.set(null); return true }
+        return try {
+            // Token not known: the node hands back the room's grant, which is then removed at once.
+            if (token.isEmpty()) { token = client.grant(pair, roomId).token; owed.set(pair.id + ":" + token) }
+            client.removeGrant(pair, SpryOffer(pair.endpoint, token, now() + 1))
+            withdrawn += token
+            owed.set(null); true
+        } catch (e: SpryException) {
+            // 403: the node no longer holds the pairing, or the grant is not this pairing's: nothing left to remove.
+            if (e.status == 403) { owed.set(null); true } else { problem = SPRY_REMOVAL_OWED; false }
+        }
+    }
+
     private suspend fun maintainLocked() {
         val pair = pairing() ?: run { own = null; return }
+        if (!settleOwed(pair)) { own = null; return }
         if (own?.endpoint != pair.endpoint) { own = null; registrar.reset() }
         if ((own?.expiresAt ?: 0) - now() < SPRY_REGRANT_SECONDS) {
             own = try { client.grant(pair, roomId) } catch (e: SpryException) {
@@ -531,8 +581,6 @@ class RoomSpry(
             }
         }
         val mine = own ?: return
-        // A grant renewed in place can come back with a token withdrawn earlier: it is this phone's own again.
-        withdrawn -= mine.token
         val shared = shared()
         runCatching { registrar.register(mine.token, roster(), removed(), sharing()) { c, r -> client.registerDevices(pair, mine, c, r) } }
         if (sharing()) runCatching { publishOffer(mine) }
@@ -599,13 +647,23 @@ class RoomSpry(
      */
     suspend fun stopSharing(): Boolean = lock.withLock {
         val pair = pairing() ?: return@withLock true
+        // One already owed: settle it, and ask for nothing new.
+        if (owed.get() != null) return@withLock settleOwed(pair)
         val mine = own ?: try { client.grant(pair, roomId) } catch (e: SpryException) {
             // 403: the node no longer holds the pairing, so it holds no grant made with it.
-            return@withLock e.status == 403
+            if (e.status == 403) return@withLock true
+            // Owed with the token unknown: no new grant here until the node has been asked and the grant removed.
+            owed.set(pair.id + ":")
+            return@withLock false
         }
         withdrawn += mine.token
         own = null; registrar.reset()
-        try { client.removeGrant(pair, mine); true } catch (e: SpryException) { e.status == 403 }
+        try { client.removeGrant(pair, mine); true } catch (e: SpryException) {
+            if (e.status == 403) return@withLock true
+            // Kept, and asked again before any new grant here: until then the others keep access.
+            owed.set(pair.id + ":" + mine.token)
+            false
+        }
     }
 
     /** Leaving the room: drop this phone's grant for it. False when there was

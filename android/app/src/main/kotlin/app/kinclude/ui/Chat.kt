@@ -431,6 +431,9 @@ internal fun ShareCallServer(graph: AppGraph, room: app.kinclude.core.CallRoom) 
             Text("Everyone in this room can then call through it. Turning it off stops their access within five minutes.",
                 style = MaterialTheme.typography.bodySmall)
             problem?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
+                ?: fromGraph(graph, room.roomId, "removal-owed") { graph.callFor(room).spry?.removalOwed() == true }?.takeIf { it }?.let {
+                    Text(app.kinclude.core.SPRY_REMOVAL_OWED, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                }
         }
         androidx.compose.material3.Switch(on, { next ->
             busy = true; problem = null

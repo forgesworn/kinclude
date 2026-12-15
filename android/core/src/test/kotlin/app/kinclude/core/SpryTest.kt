@@ -314,17 +314,40 @@ class SpryTest {
         assertFalse("a withdrawal the node never heard is not reported as done", dad.stopSharing())
         node.down = false
         assertEquals("the grant still stands at the node", shared.token, node.grants.values.single().token)
-        // The node renews a room's grant in place, with the same token: it is this phone's own again, not locked out.
-        assertTrue("and this phone still has its own server", dad.prepare().isNotEmpty())
-        assertEquals("nothing more is published", 1, published.size)
+        assertTrue(dad.removalOwed())
+        val renewals = node.requests.count { it == "/v1/grants" }
 
-        // Sharing again, then off with the node there: confirmed, and a fresh grant carries its own calls.
-        chosen = true; dad.maintain()
-        chosen = false
-        assertTrue(dad.stopSharing())
-        assertTrue(node.grants.isEmpty())
+        // Still away: nothing new is asked for, so the grant is not renewed with the others' keys on it.
+        node.down = true
+        assertTrue(dad.prepare().isEmpty())
+        assertEquals(SPRY_REMOVAL_OWED, dad.problem)
+        node.down = false
+
+        // The node is back: the removal owed goes first, then a fresh grant carries the phone's own calls.
         assertTrue(dad.prepare().isNotEmpty())
+        assertFalse(dad.removalOwed())
+        assertEquals("the shared grant was never renewed", renewals + 1, node.requests.count { it == "/v1/grants" })
         assertTrue(node.grants.values.single().token != shared.token)
+        assertEquals("nothing more is published", 1, published.size)
+    }
+
+    @Test fun aRemovalOwedOutlivesARestart() = runBlocking {
+        val pair = client.pair(SpryPairLink.parse(node.pairingLink(), node.clock))
+        val rows = ArrayList<SpryRosterRow>()
+        val kept = MemoryRemovalOwed()
+        fun fresh() = RoomSpry(client, { pair }, "aa".repeat(32), Entropy.bytes(32), mumPk, "dd".repeat(32), false, { chosen }, { rows }, { emptySet() },
+            { }, { node.clock }, mayUse = { false }, owed = kept)
+        chosen = true; fresh().maintain(); chosen = false
+        val token = node.grants.values.single().token
+        node.down = true
+        assertFalse(fresh().stopSharing())
+        node.down = false
+        // Restarted: the new RoomSpry settles what is owed before it asks for a grant.
+        val after = fresh()
+        assertTrue(after.removalOwed())
+        assertTrue(after.prepare().isNotEmpty())
+        assertFalse(after.removalOwed())
+        assertTrue(node.grants.values.single().token != token)
     }
 
     @Test fun stoppingSharingWithNoGrantInHandStillRemovesTheOneTheNodeHolds() = runBlocking {

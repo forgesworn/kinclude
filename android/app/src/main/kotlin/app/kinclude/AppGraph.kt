@@ -124,6 +124,8 @@ class AppGraph(private val context: Context) {
     suspend fun unpairCallServer() {
         val pair = spryPairing ?: return
         spry.unpair(pair)
+        // The node dropped every grant made with the pairing, so no removal is owed any more.
+        prefs.all.keys.filter { it.startsWith("spry.owed.") }.let { keys -> prefs.edit().apply { keys.forEach(::remove) }.apply() }
         roomCalls.values.forEach { c -> runCatching { c.spry?.leave() } }
         kotlinx.coroutines.withContext(Dispatchers.IO) { spryFile.delete() }
         pairingCache = null; spryDropped = false
@@ -312,7 +314,7 @@ class AppGraph(private val context: Context) {
         store.delete()
         spryFile.delete(); pairingCache = null
         prefs.edit().remove("spry.dropped").apply()
-        prefs.all.keys.filter { it.startsWith("spry.share.") }.let { keys -> prefs.edit().apply { keys.forEach(::remove) }.remove("spry.consent").remove("spry.declined").apply() }
+        prefs.all.keys.filter { it.startsWith("spry.share.") || it.startsWith("spry.owed.") }.let { keys -> prefs.edit().apply { keys.forEach(::remove) }.remove("spry.consent").remove("spry.declined").apply() }
         prefs.edit().remove("backup.at").remove("backup.rooms").apply()
         _household.value = null
         changed()
@@ -326,7 +328,11 @@ class AppGraph(private val context: Context) {
                 c.spry = app.kinclude.core.RoomSpry(spry, { spryPairing }, room.roomId, ctx.deviceSk, ctx.me, ctx.device, room.madeHere && !isChild,
                     { sharesCallServer(room.roomId) }, { c.spryRoster() }, { room.removedPeople() }, { c.publishOffer(it) },
                     mayUse = ::mayUseCallServer,
-                    onDropped = { if (!spryDropped) { spryDropped = true; changed() } })
+                    onDropped = { if (!spryDropped) { spryDropped = true; changed() } },
+                    owed = object : app.kinclude.core.SpryRemovalOwed {
+                        override fun get() = prefs.getString("spry.owed.${room.roomId}", null)
+                        override fun set(value: String?) { prefs.edit().apply { if (value == null) remove("spry.owed.${room.roomId}") else putString("spry.owed.${room.roomId}", value) }.apply() }
+                    })
                 c.watch()
             }
         }
