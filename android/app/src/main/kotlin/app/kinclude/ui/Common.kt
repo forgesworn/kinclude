@@ -25,12 +25,30 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-/** Load something from the household, again whenever it changes. */
+/**
+ * Load something from the household, again whenever it changes. A load that
+ * fails keeps what was shown before ([loadKeepingLast]): the screen is not
+ * emptied until the next change, which may never come.
+ */
 @Composable
 fun <T> fromGraph(graph: AppGraph, vararg keys: Any?, load: suspend () -> T): T? {
     val tick by graph.tick.collectAsStateWithLifecycle()
-    val value by produceState<T?>(null, tick, *keys) { value = runCatching { load() }.getOrNull() }
+    val value by produceState<T?>(null, tick, *keys) { value = loadKeepingLast(value, load = load) }
     return value
+}
+
+/**
+ * [load], tried once more after [retryMs] if it fails; if that fails too,
+ * [last], what was there before. A cancellation is not a failure: it is
+ * passed on.
+ */
+internal suspend fun <T> loadKeepingLast(last: T?, retryMs: Long = 250, load: suspend () -> T): T? {
+    repeat(2) { attempt ->
+        try { return load() }
+        catch (e: kotlinx.coroutines.CancellationException) { throw e }
+        catch (_: Exception) { if (attempt == 0) kotlinx.coroutines.delay(retryMs) }
+    }
+    return last
 }
 
 /** Every room's view, by room id. */

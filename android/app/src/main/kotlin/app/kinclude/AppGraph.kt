@@ -21,6 +21,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.update
 
 /**
  * Everything the app holds for its whole life: who this phone is, its
@@ -39,7 +40,7 @@ class AppGraph(private val context: Context) {
     private var notifying: Job? = null
 
     fun changed() {
-        _tick.value = _tick.value + 1
+        _tick.bump()
         // Notifications look at the household a moment after it settles.
         if (notifying?.isActive == true) return
         notifying = scope.launch {
@@ -335,3 +336,10 @@ class AppGraph(private val context: Context) {
         val DEFAULT_ICE = listOf("stun:stun.cloudflare.com:3478")
     }
 }
+
+/**
+ * One more change, counted atomically: changes come from the rooms' threads at
+ * once, and two read-then-write increments could land as one, leaving a screen
+ * that loaded between them never told of the second.
+ */
+internal fun MutableStateFlow<Long>.bump() = update { it + 1 }
