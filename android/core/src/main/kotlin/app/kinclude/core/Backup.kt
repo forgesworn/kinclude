@@ -38,6 +38,11 @@ data class BackupContents(
     val bunkerSigner: String? = null,
     val bunkerClientKey: String? = null,
     val bunkerRelays: List<String> = emptyList(),
+    /** "Always relay calls" when the backup was made. Null in a backup from before it was kept. */
+    val relayOnly: Boolean? = null,
+    /** The shared call servers the person said to stop using (callServerChoice keys). Null in a
+     *  backup from before they were kept. Decided by the owner, 15 December 2026. */
+    val stoppedCallServers: List<String>? = null,
 )
 
 /**
@@ -103,6 +108,8 @@ object Backup {
         c.bunkerSigner?.let { put("bunkerSigner", it) }
         c.bunkerClientKey?.let { put("bunkerClientKey", it) }
         if (c.bunkerRelays.isNotEmpty()) put("bunkerRelays", JsonArray(c.bunkerRelays.map(::JsonPrimitive)))
+        c.relayOnly?.let { put("relayOnly", it) }
+        c.stoppedCallServers?.let { put("stoppedCallServers", JsonArray(it.map(::JsonPrimitive))) }
     }.toString()
 
     private fun read(text: String): BackupContents? = runCatching {
@@ -110,7 +117,8 @@ object Backup {
         fun s(k: String) = o[k]?.jsonPrimitive?.contentOrNull
         fun list(k: String) = o[k]?.jsonArray?.map { it.jsonPrimitive.content } ?: emptyList()
         val c = BackupContents(s("child") == "true", s("name")!!, s("secretKey"), s("signerPackage"), s("pubkey"), s("household")!!,
-            list("relays"), o["callServers"]?.jsonArray?.map { it.jsonPrimitive.content }, s("bunkerSigner"), s("bunkerClientKey"), list("bunkerRelays"))
+            list("relays"), o["callServers"]?.jsonArray?.map { it.jsonPrimitive.content }, s("bunkerSigner"), s("bunkerClientKey"), list("bunkerRelays"),
+            s("relayOnly")?.toBooleanStrictOrNull(), o["stoppedCallServers"]?.jsonArray?.map { it.jsonPrimitive.content })
         val kinds = listOf(
             c.secretKey != null,
             c.signerPackage != null && c.pubkey != null,

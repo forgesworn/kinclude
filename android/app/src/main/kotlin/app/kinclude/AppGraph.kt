@@ -283,7 +283,7 @@ class AppGraph(private val context: Context) {
         val file = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
             app.kinclude.core.Backup.seal(app.kinclude.core.BackupContents(saved.child, saved.name, saved.secretKey, saved.signerPackage,
                 saved.pubkey, app.kinclude.core.HouseholdJson.write(data), relays, iceServers,
-                saved.bunkerSigner, saved.bunkerClientKey, saved.bunkerRelays), passphrase)
+                saved.bunkerSigner, saved.bunkerClientKey, saved.bunkerRelays, relayOnly, hostChoices("spry.declined").sorted()), passphrase)
         }
         return file
     }
@@ -311,7 +311,10 @@ class AppGraph(private val context: Context) {
         if (c.relays.isNotEmpty()) relays = c.relays
         // An empty list is a choice the person made (no call servers, not even the default): it comes back as it was.
         c.callServers?.let { iceServers = it }
+        c.relayOnly?.let { relayOnly = it }
         open(identities.load()!!)
+        // Kept per person on the phone, so after opening, when this phone knows who it is.
+        c.stoppedCallServers?.forEach { setHostChoice("spry.declined", it, true) }
         backedUp() // after opening, so the rooms it counts are the ones the backup brought back
     }
 
