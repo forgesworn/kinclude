@@ -439,6 +439,16 @@ data class CallServerChooser(
 )
 
 /**
+ * What a child's phone keeps of the call servers typed in: `stun:` lines only
+ * (first), which carry no login and relay nothing. Every other line (second)
+ * is refused: a `turn:` server would see the phone's internet address, and a
+ * child's phone reaches no server one of its guardians does not run.
+ * Decided by the owner, 15 December 2026.
+ */
+fun childTypedServers(lines: List<String>): Pair<List<String>, List<String>> =
+    lines.map { it.trim() }.filter { it.isNotEmpty() }.partition { it.lowercase().startsWith("stun:") || it.lowercase().startsWith("stuns:") }
+
+/**
  * Whether a phone is known to be an adult's: only when the saved identity and
  * the household's own record both say it is not a child's. Either one missing
  * (null), or the two disagreeing, makes it a child's. One record is not
@@ -501,6 +511,12 @@ class RoomSpry(
     private val onDropped: () -> Unit = {},
     /** A grant removal the node has not yet confirmed, if any. */
     private val owed: SpryRemovalOwed = MemoryRemovalOwed(),
+    /**
+     * Whether this phone's own pairing may carry calls here. False on a child's
+     * phone: a pairing made before the rule is kept only so it can be removed,
+     * never used for a call, never put first, never shared.
+     */
+    private val ownForCalls: () -> Boolean = { true },
 ) {
     private val key = roomSpryKey(deviceSk)
     val publicKey: String = spryPublicKey(deviceSk)
@@ -517,7 +533,7 @@ class RoomSpry(
     /** What the last request that failed said, for the call screen. */
     @Volatile var problem: String? = null; private set
 
-    fun sharing(): Boolean = pairing() != null && (madeHere || chosen())
+    fun sharing(): Boolean = pairing() != null && ownForCalls() && (madeHere || chosen())
 
     /**
      * A descriptor the room carries, from one device: its member's own offer, or
@@ -559,7 +575,7 @@ class RoomSpry(
     }
 
     /** Whether any server could carry a call here: this phone's own, or one shared and agreed to. */
-    fun available(): Boolean = pairing() != null || shared() != null
+    fun available(): Boolean = pairing() != null && ownForCalls() || shared() != null
 
     /** Make sure this phone's own grant is current, registered and, where it
      *  shares, published. Called when the room opens and its roster changes. */
@@ -593,6 +609,7 @@ class RoomSpry(
     private suspend fun maintainLocked() {
         val pair = pairing() ?: run { own = null; return }
         if (!settleOwed(pair)) { own = null; return }
+        if (!ownForCalls()) { own = null; return }
         if (own?.endpoint != pair.endpoint) { own = null; registrar.reset() }
         if ((own?.expiresAt ?: 0) - now() < SPRY_REGRANT_SECONDS) {
             own = try { client.grant(pair, roomId) } catch (e: SpryException) {

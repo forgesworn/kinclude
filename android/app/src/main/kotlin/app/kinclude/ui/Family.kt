@@ -276,6 +276,7 @@ private fun ThisPhone(graph: AppGraph, h: Household) {
     val clipboard = LocalClipboardManager.current
     var relays by remember { mutableStateOf(graph.relays.joinToString("\n")) }
     var ice by remember { mutableStateOf(graph.iceServers.joinToString("\n")) }
+    var iceRefused by remember { mutableStateOf<String?>(null) }
     var forget by remember { mutableStateOf(false) }
     var forgetting by remember { mutableStateOf<String?>(null) }
     val forgetScope = rememberCoroutineScope()
@@ -306,7 +307,8 @@ private fun ThisPhone(graph: AppGraph, h: Household) {
         Text("Calls connect reliably only through a call server: your own, or one family or friends share. Kinclude has none of its own.",
             style = MaterialTheme.typography.bodySmall)
         CallServerPairing(graph)
-        Text("Or type in a TURN server: each on its own line, with its username and password after the address. Without any call server you can still join calls others start.",
+        Text(if (graph.choosesCallServers) "Or type in a TURN server: each on its own line, with its username and password after the address. Without any call server you can still join calls others start."
+            else "On a child's phone only stun: lines can be typed here. A call server sees this phone's internet address, so only one a parent or carer runs is used, shared in a room.",
             style = MaterialTheme.typography.bodySmall)
         OutlinedTextField(ice, { ice = it }, Modifier.fillMaxWidth(), textStyle = MaterialTheme.typography.bodySmall, keyboardOptions = Addresses)
         var relayOnly by remember { mutableStateOf(graph.relayOnly) }
@@ -318,9 +320,11 @@ private fun ThisPhone(graph: AppGraph, h: Household) {
             }
             Switch(relayOnly, { relayOnly = it; graph.relayOnly = it })
         }
+        iceRefused?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
         OutlinedButton({
             graph.relays = relays.split(Regex("\\s+")).filter { it.startsWith("ws") }
-            graph.iceServers = ice.split('\n').map { it.trim() }.filter { it.isNotEmpty() }
+            iceRefused = graph.saveIceServers(ice.split('\n'))
+            ice = graph.iceServers.joinToString("\n")
         }) { Text("Save (applies next time Kinclude starts)") }
     }
     OutlinedButton({ forget = true }, Modifier.fillMaxWidth(), colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error)) { Text("Forget this phone") }

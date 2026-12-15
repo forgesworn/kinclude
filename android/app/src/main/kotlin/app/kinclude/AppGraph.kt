@@ -107,6 +107,8 @@ class AppGraph(private val context: Context) {
 
     /** Pair with a call server from the link its owner made. */
     suspend fun pairCallServer(link: String) {
+        // A child's phone reaches no server a guardian does not run: it does not pair with one.
+        check(!isChild) { "A child's phone does not pair with a call server. A parent or carer can share theirs in a room." }
         val pair = spry.pair(app.kinclude.core.SpryPairLink.parse(link, System.currentTimeMillis() / 1000))
         kotlinx.coroutines.withContext(Dispatchers.IO) { spryFile.write(pair.toJson().toString()) }
         pairingCache = pair; pairingLoaded = true; spryDropped = false
@@ -135,7 +137,23 @@ class AppGraph(private val context: Context) {
     val calls by lazy { WebRtcCalls(context).also { it.relayOnly = relayOnly } }
 
     /** Whether this phone has a TURN server to carry its calls: without one, it does not offer to start them. */
-    val canStartCalls: Boolean get() = iceServers.any { it.startsWith("turn:") || it.startsWith("turns:") }
+    val canStartCalls: Boolean get() = callIceServers.any { it.startsWith("turn:") || it.startsWith("turns:") }
+
+    /** The typed servers calls use: on a child's phone, its `stun:` lines only, whatever was saved or restored. */
+    private val callIceServers: List<String>
+        get() = if (isChild) app.kinclude.core.childTypedServers(iceServers).first else iceServers
+
+    /**
+     * Save the typed call servers. On a child's phone only `stun:` lines are kept, and
+     * what was refused is said, returned here for the screen. Null when all was kept.
+     */
+    fun saveIceServers(lines: List<String>): String? {
+        if (!isChild) { iceServers = lines.map { it.trim() }.filter { it.isNotEmpty() }; return null }
+        val (kept, refused) = app.kinclude.core.childTypedServers(lines)
+        iceServers = kept
+        return if (refused.isEmpty()) null else
+            "Not saved: ${refused.joinToString(", ") { it.substringBefore(' ') }}. On a child's phone only stun: lines are kept. A call server sees this phone's internet address, so only one a parent or carer runs is used, shared in a room."
+    }
 
     /** Calls only through a call server: see [WebRtcCalls.relayOnly]. */
     var relayOnly: Boolean
@@ -329,7 +347,7 @@ class AppGraph(private val context: Context) {
 
     fun callFor(room: app.kinclude.core.CallRoom): RoomCall = synchronized(roomCalls) {
         roomCalls.getOrPut(room.roomId) {
-            RoomCall(room, calls, iceServers.map { WebRtcCalls.ice(it) }, onChange = { changed() }).also { c ->
+            RoomCall(room, calls, callIceServers.map { WebRtcCalls.ice(it) }, onChange = { changed() }).also { c ->
                 c.relayOnly = { relayOnly }
                 val ctx = room.callContext()
                 c.spry = app.kinclude.core.RoomSpry(spry, { spryPairing }, room.roomId, ctx.deviceSk, ctx.me, ctx.device, room.madeHere && !isChild,
@@ -339,7 +357,8 @@ class AppGraph(private val context: Context) {
                     owed = object : app.kinclude.core.SpryRemovalOwed {
                         override fun get() = prefs.getString("spry.owed.${room.roomId}", null)
                         override fun set(value: String?) { prefs.edit().apply { if (value == null) remove("spry.owed.${room.roomId}") else putString("spry.owed.${room.roomId}", value) }.apply() }
-                    })
+                    },
+                    ownForCalls = { !isChild })
                 c.watch()
             }
         }
@@ -347,7 +366,7 @@ class AppGraph(private val context: Context) {
 
     /** Whether this phone can start a call here: a TURN server typed in, its own paired server, or one shared in the room. */
     fun canStartCall(room: app.kinclude.core.CallRoom): Boolean =
-        canStartCalls || spryPairing != null || roomCalls[room.roomId]?.spry?.available() == true
+        canStartCalls || (spryPairing != null && !isChild) || roomCalls[room.roomId]?.spry?.available() == true
 
     /** "Share my call server here", for a room this phone did not make. Kept on this phone only. */
     fun sharesCallServer(roomId: String): Boolean = prefs.getBoolean("spry.share.$roomId", false)

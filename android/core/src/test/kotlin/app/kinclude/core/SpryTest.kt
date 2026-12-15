@@ -309,6 +309,38 @@ class SpryTest {
         assertEquals(listOf(SharedCallServer(mumPk, node.host, false)), kid.offered())
     }
 
+    @Test fun aChildsPhoneKeepsOnlyStunLinesTyped() {
+        val (kept, refused) = childTypedServers(listOf("stun:stun.example.org:3478", " turn:turn.example.org:3478 user pass ", "turns:t.example.org:443 u p", "STUN:other.example.org", ""))
+        assertEquals(listOf("stun:stun.example.org:3478", "STUN:other.example.org"), kept)
+        assertEquals(listOf("turn:turn.example.org:3478 user pass", "turns:t.example.org:443 u p"), refused)
+    }
+
+    @Test fun aPairingOnAChildsPhoneIsKeptOnlySoItCanBeRemoved() = runBlocking {
+        val pair = client.pair(SpryPairLink.parse(node.pairingLink(), node.clock))
+        val rows = ArrayList<SpryRosterRow>()
+        val published = ArrayList<dev.forgesworn.kithmoot.protocol.SpryOffer>()
+        val sk = Entropy.bytes(32)
+        chosen = true
+        val kid = RoomSpry(client, { pair }, "66".repeat(32), sk, "bb".repeat(32), dev.forgesworn.kithmoot.crypto.Schnorr.publicKeyHex(sk), true, { chosen }, { rows },
+            { removed }, { published += it }, { node.clock }, mayUse = { false }, ownForCalls = { false })
+        rows += SpryRosterRow("bb".repeat(32), "d1", kid.publicKey, false)
+        val before = node.requests.size
+        assertFalse("not shared, even in a room it made", kid.sharing())
+        assertFalse("not a server this phone can call through", kid.available())
+        assertTrue(kid.prepare().isEmpty())
+        assertEquals("the node was never asked for a grant or a login", before, node.requests.size)
+        assertTrue(published.isEmpty())
+
+        // A grant shared before the rule can still be removed.
+        val earlier = RoomSpry(client, { pair }, "66".repeat(32), sk, "bb".repeat(32), kid.publicKey, true, { chosen }, { rows },
+            { removed }, { published += it }, { node.clock }, mayUse = { false })
+        earlier.maintain()
+        assertEquals(1, node.grants.size)
+        assertTrue(kid.stopSharing())
+        assertTrue(node.grants.isEmpty())
+        chosen = false
+    }
+
     private val me = "aa".repeat(32); private val mum = "bb".repeat(32); private val friend = "cc".repeat(32)
     private fun adult(relayOnly: Boolean, consented: Set<String> = emptySet(), declined: Set<String> = emptySet()) =
         CallServerChooser(me, adult = true, guardians = emptySet(), relayOnly, consented, declined)
