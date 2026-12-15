@@ -368,9 +368,12 @@ Credentials are fetched only for a call, renewed when 90 seconds remain,
 and only from the host that granted them; the address must be public HTTPS.
 Unpairing asks the node to drop the pairing, which drops every grant made
 with it; the phone keeps the pairing, and its key, until the node confirms.
-Leaving a room asks the node to drop that room's grant; when it does not
-confirm, the removal is kept after the room is gone and asked again at
-every start and before the phone asks the node for any new grant.
+Leaving a room asks the node to drop that room's grant. The removal is
+written down on the phone before the node is asked, so a leave cancelled
+or cut short still owes it, and the phone asks for no grant in that room
+again until it is settled; it is asked again at every start and before any
+new grant. A phone that was never handed a grant in a room asks the node
+nothing when it leaves it or stops sharing there.
 
 Whoever runs a call server sees the internet address of every phone that
 uses it: on each login, and as the relay. The member a shared server is
@@ -387,7 +390,9 @@ guardians shares, by the signed family links, without asking; nothing
 else, and none nobody can be named for. It never pairs with a server of
 its own (one paired before is kept only to be removed), and of typed
 servers it keeps only `stun:` lines. An offer the phone may not use is
-never contacted, and a later offer does not displace the one in use. When
+never contacted, and a later offer does not displace the one in use while
+its logins work; when one fails, the newest other offer the phone may use
+is tried, within the same call. When
 "Always relay calls" is off, the call screen says the call can go directly
 between the phones. A backup keeps "Always relay calls" and the servers the
 person stopped using.

@@ -139,8 +139,12 @@ class SpryTest {
                      who: String = "aa".repeat(32)): Pair<RoomSpry, ByteArray> {
         val sk = Entropy.bytes(32)
         return RoomSpry(client, { pair }, roomId, sk, who, dev.forgesworn.kithmoot.crypto.Schnorr.publicKeyHex(sk), made, { chosen }, roster, { removed },
-            { published += it }, { node.clock }, mayUse = { host, _ -> host != null && host in agreed }, onDropped = { dropped++ }) to sk
+            { published += it }, { node.clock }, mayUse = { host, _ -> host != null && host in agreed }, onDropped = { dropped++ },
+            owed = owedIn.getOrPut(roomId + who) { MemoryRemovalOwed() }, held = heldIn.getOrPut(roomId + who) { MemoryGrantHeld() }) to sk
     }
+    /** What the phone keeps on disk for each room, shared by every RoomSpry made for it here, as across a restart. */
+    private val owedIn = HashMap<String, MemoryRemovalOwed>()
+    private val heldIn = HashMap<String, MemoryGrantHeld>()
     /** The app's answer to the per-host check: the members whose call server the phone under test may use. */
     private val agreed = HashSet<String>()
     private var chosen = false
@@ -321,8 +325,9 @@ class SpryTest {
         val published = ArrayList<dev.forgesworn.kithmoot.protocol.SpryOffer>()
         val sk = Entropy.bytes(32)
         chosen = true
+        val held = MemoryGrantHeld()
         val kid = RoomSpry(client, { pair }, "66".repeat(32), sk, "bb".repeat(32), dev.forgesworn.kithmoot.crypto.Schnorr.publicKeyHex(sk), true, { chosen }, { rows },
-            { removed }, { published += it }, { node.clock }, mayUse = { _, _ -> false }, ownForCalls = { false })
+            { removed }, { published += it }, { node.clock }, mayUse = { _, _ -> false }, ownForCalls = { false }, held = held)
         rows += SpryRosterRow("bb".repeat(32), "d1", kid.publicKey, false)
         val before = node.requests.size
         assertFalse("not shared, even in a room it made", kid.sharing())
@@ -333,7 +338,7 @@ class SpryTest {
 
         // A grant shared before the rule can still be removed.
         val earlier = RoomSpry(client, { pair }, "66".repeat(32), sk, "bb".repeat(32), kid.publicKey, true, { chosen }, { rows },
-            { removed }, { published += it }, { node.clock }, mayUse = { _, _ -> false })
+            { removed }, { published += it }, { node.clock }, mayUse = { _, _ -> false }, held = held)
         earlier.maintain()
         assertEquals(1, node.grants.size)
         assertTrue(kid.stopSharing())
@@ -436,26 +441,158 @@ class SpryTest {
     @Test fun leavingARoomRemovesItsGrantOrKeepsTheRemovalOwed() = runBlocking {
         val pair = client.pair(SpryPairLink.parse(node.pairingLink(), node.clock))
         val rows = ArrayList<SpryRosterRow>()
-        val kept = MemoryRemovalOwed()
-        var settledFirst = 0
+        val left = SpryLeftRooms(client, MemoryLeftStore()) { node.clock }
         fun fresh(id: String) = RoomSpry(client, { pair }, id, Entropy.bytes(32), mumPk, "dd".repeat(32), true, { chosen }, { rows }, { emptySet() },
-            { }, { node.clock }, mayUse = { _, _ -> false }, owed = kept, beforeGrant = { settledFirst++ })
+            { }, { node.clock }, mayUse = { _, _ -> false }, beforeGrant = { left.clearFor(pair, id) })
 
         // The node there: the grant goes.
         val here = fresh("31".repeat(32)); here.maintain()
-        assertEquals("the app's rooms-left settlement runs before a new grant", 1, settledFirst)
         assertEquals(1, node.grants.size)
-        assertTrue(here.leave())
+        left.owe("31".repeat(32), here.leave()!!)
+        left.settle(pair)
         assertTrue(node.grants.isEmpty())
+        assertFalse(left.owes("31".repeat(32)))
 
-        // The node away: the removal is owed, and settles once the node is back, with the room gone.
+        // The node away: the removal stays owed, and settles once the node is back, with the room gone.
         val away = fresh("32".repeat(32)); away.maintain()
         node.down = true
-        assertFalse(away.leave())
+        left.owe("32".repeat(32), away.leave()!!)
+        left.settle(pair)
         node.down = false
-        val entry = kept.get()!!
+        assertTrue(left.owes("32".repeat(32)))
         assertEquals(1, node.grants.size)
-        assertEquals(null to node.grants.values.single().token, settleRoomRemoval(client, pair, "32".repeat(32), entry, node.clock))
+        left.settle(pair)
+        assertTrue(node.grants.isEmpty())
+        assertFalse(left.owes("32".repeat(32)))
+    }
+
+    @Test fun aRoomLeftAsksTheNodeForNothingMore() = runBlocking {
+        val pair = client.pair(SpryPairLink.parse(node.pairingLink(), node.clock))
+        val rows = ArrayList<SpryRosterRow>()
+        chosen = true
+        val (dad, _) = room(pair, "34".repeat(32), made = false, { rows }, ArrayList())
+        rows += SpryRosterRow(mumPk, "d1", dad.publicKey, false)
+        dad.maintain()
+        val owed = dad.leave()!!
+        assertEquals(pair.id + ":" + node.grants.values.single().token, owed)
+        // A maintain or a call queued behind the leave asks for no grant and no login.
+        val before = node.requests.size
+        dad.maintain()
+        assertTrue(dad.prepare().isEmpty())
+        assertEquals(before, node.requests.size)
+        chosen = false
+    }
+
+    @Test fun aRoomStillOwingARemovalGetsNoNewGrantUntilItIsSettled() = runBlocking {
+        val pair = client.pair(SpryPairLink.parse(node.pairingLink(), node.clock))
+        val rows = ArrayList<SpryRosterRow>()
+        val roomId = "35".repeat(32)
+        val left = SpryLeftRooms(client, MemoryLeftStore()) { node.clock }
+        fun fresh() = RoomSpry(client, { pair }, roomId, Entropy.bytes(32), mumPk, "dd".repeat(32), true, { chosen }, { rows }, { emptySet() },
+            { }, { node.clock }, mayUse = { _, _ -> false }, beforeGrant = { left.clearFor(pair, roomId) })
+        val first = fresh(); first.maintain()
+        val old = node.grants.values.single().token
+
+        // Left while the node is away: owed.
+        node.down = true
+        left.owe(roomId, first.leave()!!)
+        left.settle(pair)
+        node.down = false
+
+        // Back in the room while the node is still away: no grant is asked for, so the old one is not renewed in place.
+        val again = fresh()
+        node.down = true
+        val grantsAsked = node.requests.count { it == "/v1/grants" }
+        again.maintain()
+        assertEquals(grantsAsked, node.requests.count { it == "/v1/grants" })
+        assertEquals(SPRY_REMOVAL_OWED, again.problem)
+        node.down = false
+
+        // The node back: the old grant is removed first, then a new one is made, and no later settlement touches it.
+        again.maintain()
+        assertFalse(left.owes(roomId))
+        val now = node.grants.values.single().token
+        assertTrue(now != old)
+        left.settle(pair)
+        assertEquals(now, node.grants.values.single().token)
+    }
+
+    @Test fun aStopCancelledMidRequestStillOwesTheRemoval() = runBlocking {
+        val pair = client.pair(SpryPairLink.parse(node.pairingLink(), node.clock))
+        val rows = ArrayList<SpryRosterRow>()
+        val kept = MemoryRemovalOwed()
+        val held = MemoryGrantHeld()
+        var stall = false
+        val slow = SpryClient(object : SpryHttp {
+            override suspend fun post(url: String, body: ByteArray, authorization: String): Pair<Int, String> {
+                if (stall) kotlinx.coroutines.delay(5_000)
+                return node.post(url, body, authorization)
+            }
+        }) { node.clock }
+        chosen = true
+        fun fresh() = RoomSpry(slow, { pair }, "36".repeat(32), Entropy.bytes(32), mumPk, "dd".repeat(32), false, { chosen }, { rows }, { emptySet() },
+            { }, { node.clock }, mayUse = { _, _ -> false }, owed = kept, held = held)
+        val dad = fresh(); dad.maintain()
+        val token = node.grants.values.single().token
+        chosen = false
+        stall = true
+        // The screen that asked is closed while the node is being asked.
+        assertEquals(null, kotlinx.coroutines.withTimeoutOrNull(50) { dad.stopSharing() })
+        stall = false
+        assertEquals("owed with its token, before the node was asked", pair.id + ":" + token, kept.get())
+        // So the next grant waits for the removal, and the shared one is never renewed.
+        val after = fresh()
+        assertTrue(after.prepare().isNotEmpty())
+        assertEquals(null, kept.get())
+        assertTrue(node.grants.values.single().token != token)
+    }
+
+    @Test fun aSharedServerThatStopsWorkingGivesWayToAnother() = runBlocking {
+        val other = FakeSpry("other.example.org", node.clock)
+        val elsewhere = SpryClient(other) { node.clock }
+        val dadPk = "cc".repeat(32)
+        val roomId = "37".repeat(32)
+        val rows = ArrayList<SpryRosterRow>()
+        // The child's phone reaches either node.
+        val both = SpryClient(object : SpryHttp {
+            override suspend fun post(url: String, body: ByteArray, authorization: String) =
+                (if (url.startsWith(other.endpoint)) other else node).post(url, body, authorization)
+        }) { node.clock }
+        val sk = Entropy.bytes(32)
+        val kid = RoomSpry(both, { null }, roomId, sk, "bb".repeat(32), dev.forgesworn.kithmoot.crypto.Schnorr.publicKeyHex(sk), false, { false }, { rows },
+            { removed }, { }, { node.clock }, mayUse = { host, _ -> host != null && host in agreed })
+        val mumPair = client.pair(SpryPairLink.parse(node.pairingLink(), node.clock))
+        val mums = client.grant(mumPair, roomId)
+        val dads = elsewhere.grant(elsewhere.pair(SpryPairLink.parse(other.pairingLink(), node.clock)), roomId)
+        agreed += mumPk; agreed += dadPk
+        kid.hear(dads, dadPk)
+        kid.hear(mums, mumPk)
+        assertTrue("the newest is used first", kid.prepare().all { it.urls.contains(node.host) })
+
+        // Mum stops sharing: her grant goes at her node. The next login moves to dad's, in the same call.
+        client.removeGrant(mumPair, mums)
+        node.clock += 400; other.clock = node.clock
+        val moved = kid.renew()
+        assertNotNull("moved to dad's: ${kid.problem}", moved)
+        assertTrue(moved!!.all { it.urls.contains(other.host) })
+        assertTrue(kid.prepare().all { it.urls.contains(other.host) })
+    }
+
+    @Test fun aPhoneThatNeverHeldAGrantHereAsksNothingWhenItStopsOrLeaves() = runBlocking {
+        val pair = client.pair(SpryPairLink.parse(node.pairingLink(), node.clock))
+        val rows = ArrayList<SpryRosterRow>()
+        // A child's phone with a pairing from before the rule.
+        val sk = Entropy.bytes(32)
+        val kid = RoomSpry(client, { pair }, "38".repeat(32), sk, "bb".repeat(32), dev.forgesworn.kithmoot.crypto.Schnorr.publicKeyHex(sk), false, { chosen }, { rows },
+            { removed }, { }, { node.clock }, mayUse = { _, _ -> false }, ownForCalls = { false })
+        // An adult's phone that never made a grant in this room.
+        val (dad, _) = room(pair, "39".repeat(32), made = false, { rows }, ArrayList())
+        val before = node.requests.size
+        assertTrue(kid.stopSharing())
+        assertTrue(dad.stopSharing())
+        assertEquals(null, kid.leave())
+        assertEquals(null, dad.leave())
+        assertEquals("the node was asked nothing, so no grant was made only to be removed", before, node.requests.size)
         assertTrue(node.grants.isEmpty())
     }
 
@@ -475,8 +612,9 @@ class SpryTest {
         val pair = client.pair(SpryPairLink.parse(node.pairingLink(), node.clock))
         val rows = ArrayList<SpryRosterRow>()
         val kept = MemoryRemovalOwed()
+        val held = MemoryGrantHeld()
         fun fresh() = RoomSpry(client, { pair }, "aa".repeat(32), Entropy.bytes(32), mumPk, "dd".repeat(32), false, { chosen }, { rows }, { emptySet() },
-            { }, { node.clock }, mayUse = { _, _ -> false }, owed = kept)
+            { }, { node.clock }, mayUse = { _, _ -> false }, owed = kept, held = held)
         chosen = true; fresh().maintain(); chosen = false
         val token = node.grants.values.single().token
         node.down = true

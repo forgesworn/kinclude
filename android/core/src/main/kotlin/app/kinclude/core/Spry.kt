@@ -455,6 +455,76 @@ class MemoryRemovalOwed : SpryRemovalOwed {
 }
 
 /**
+ * The grant removals owed for rooms this phone has left, kept on the phone by
+ * room (`spry.left.<room>` in the app), each as `<pairing id>:<token>`. Each is
+ * written before the node is asked, so a leave that is cancelled, or an app
+ * that is closed mid-request, still owes it.
+ */
+interface SpryLeftStore {
+    fun all(): Map<String, String>
+    fun set(roomId: String, value: String?)
+}
+
+/** Rooms left, kept in memory only: for tests. */
+class MemoryLeftStore : SpryLeftStore {
+    private val map = java.util.concurrent.ConcurrentHashMap<String, String>()
+    override fun all(): Map<String, String> = HashMap(map)
+    override fun set(roomId: String, value: String?) { if (value == null) map.remove(roomId) else map[roomId] = value }
+}
+
+/**
+ * Settles the removals owed for rooms this phone has left. One settlement at a
+ * time: a second caller waits for the first, then settles what is still owed.
+ */
+class SpryLeftRooms(private val client: SpryClient, private val store: SpryLeftStore, private val now: () -> Long) {
+    private val lock = kotlinx.coroutines.sync.Mutex()
+
+    /** Record what [roomId] owes ([entry]: `<pairing id>:<token>`), before anything is asked of the node. */
+    fun owe(roomId: String, entry: String) = store.set(roomId, entry)
+
+    /** Whether a removal is still owed for [roomId]. */
+    fun owes(roomId: String): Boolean = store.all().containsKey(roomId)
+
+    /** Ask the node to settle each removal owed, under [pair]. */
+    suspend fun settle(pair: SpryPairing) = lock.withLock {
+        for ((roomId, entry) in store.all()) {
+            val (left, _) = settleRoomRemoval(client, pair, roomId, entry, now())
+            store.set(roomId, left)
+        }
+    }
+
+    /**
+     * Before a new grant in [roomId]: settle what is owed, waiting for a
+     * settlement already running, and answer whether that room owes nothing.
+     * While a removal is owed for the room, no grant may be asked for there:
+     * the node would renew the old grant in place, for 30 days, with the
+     * others' keys still on it, and the removal would later take away the
+     * grant the room is using.
+     */
+    suspend fun clearFor(pair: SpryPairing, roomId: String): Boolean {
+        settle(pair)
+        return !owes(roomId)
+    }
+}
+
+/**
+ * A note a room keeps on the phone: the pairing id under which this phone was
+ * last handed a grant there. Only then can the node hold one to remove when
+ * the phone holds none in memory.
+ */
+interface SpryGrantHeld {
+    fun get(): String?
+    fun set(value: String?)
+}
+
+/** A grant-held note kept in memory only: for tests. */
+class MemoryGrantHeld : SpryGrantHeld {
+    @Volatile private var value: String? = null
+    override fun get() = value
+    override fun set(value: String?) { this.value = value }
+}
+
+/**
  * Who is asking the per-host check, as the phone knows them. [adult] is true
  * only for a phone known to be an adult's: one whose kind is unknown,
  * unreadable or disputed is a child's, which is the side that fails safe.
@@ -525,7 +595,8 @@ fun mayUseCallServer(who: CallServerChooser, host: String?, where: String): Bool
  * `mayUse` check, answered by the app ([mayUseCallServer]). Whoever runs it
  * sees this phone's internet address, on every login and as the relay. An offer this phone may not use is kept for the
  * screen and is never contacted. A second offer does not displace the one in
- * use.
+ * use while its logins work; when a login fails, the newest other one this
+ * phone may use is tried.
  *
  * Logins are fetched only for a call: [prepare] before one, [renew] during
  * one. Nothing here polls while no call is on.
@@ -557,8 +628,14 @@ class RoomSpry(
     private val ownForCalls: () -> Boolean = { true },
     /** This phone's person's guardians, whose own unmarked offer names them even beside another's unmarked copy. */
     private val guardians: () -> Set<String> = { emptySet() },
-    /** Run before this phone asks the node for a new grant: the app settles removals owed for rooms it has left. */
-    private val beforeGrant: suspend () -> Unit = {},
+    /**
+     * Run before this phone asks the node for a new grant: the app settles removals
+     * owed for rooms it has left. False while one is still owed for this room, and
+     * then no grant is asked for.
+     */
+    private val beforeGrant: suspend () -> Boolean = { true },
+    /** The pairing id under which this phone was last handed a grant here, kept across restarts. */
+    private val held: SpryGrantHeld = MemoryGrantHeld(),
 ) {
     private val key = roomSpryKey(deviceSk)
     val publicKey: String = spryPublicKey(deviceSk)
@@ -570,6 +647,10 @@ class RoomSpry(
     private val offers = LinkedHashMap<String, Pair<SpryDescriptor, String>>()
     /** The offer this phone last used (endpoint and token), so another cannot displace it. */
     @Volatile private var using: String? = null
+    /** Shared offers whose last login failed: another is used while one works. */
+    private val failing = HashSet<String>()
+    /** The room was left: nothing more is asked of the node here. */
+    @Volatile private var left = false
     private val withdrawn = HashSet<String>()
     private val logins = LinkedHashMap<String, SpryLogin>()
     /** What the last request that failed said, for the call screen. */
@@ -605,15 +686,28 @@ class RoomSpry(
             .map { it to kincludeOfferHost(all, it.endpoint, it.token, guardians()) }
     }
 
+    /** When an offer was last published, by any device: the newest is tried first, as KithMoot moves to the newest descriptor. */
+    private fun publishedAt(o: SpryOffer): Long = synchronized(offers) {
+        offers.values.filter { id(it.first.offer) == id(o) }.maxOfOrNull { it.first.updatedAt } ?: 0
+    }
+
     /** The servers shared here, for the screen. */
     fun offered(): List<SharedCallServer> = live().map { (o, host) -> SharedCallServer(host, where(o), mayUse(host, where(o))) }
 
     private fun where(o: SpryOffer): String = java.net.URI(o.endpoint).host
 
-    /** The one shared offer this phone uses: the one already in use while it stands, else the first it may use. */
+    /**
+     * The one shared offer this phone uses: the one already in use while it stands
+     * and its logins work, else the newest it may use whose last login did not
+     * fail. When every one it may use has failed, the one in use (or the newest)
+     * is tried again.
+     */
     private fun shared(): SpryOffer? {
         val usable = live().filter { (o, host) -> mayUse(host, where(o)) }.map { it.first }
-        val pick = usable.firstOrNull { id(it) == using } ?: usable.firstOrNull()
+            .sortedByDescending(::publishedAt)
+        val working = usable.filter { id(it) !in failing }
+        val pick = working.firstOrNull { id(it) == using } ?: working.firstOrNull()
+            ?: usable.firstOrNull { id(it) == using } ?: usable.firstOrNull()
         using = pick?.let(::id)
         return pick
     }
@@ -635,21 +729,25 @@ class RoomSpry(
      */
     private suspend fun settleOwed(pair: SpryPairing): Boolean {
         val entry = owed.get() ?: return true
-        val (left, removed) = settleRoomRemoval(client, pair, roomId, entry, now())
-        removed?.let { withdrawn += it }
-        owed.set(left)
-        if (left != null) problem = SPRY_REMOVAL_OWED
-        return left == null
+        val (still, removed) = settleRoomRemoval(client, pair, roomId, entry, now())
+        // A token learnt is never used here again, removed or not.
+        (removed ?: still?.substringAfter(':', "")?.ifEmpty { null })?.let { withdrawn += it }
+        owed.set(still)
+        if (still == null) held.set(null) else problem = SPRY_REMOVAL_OWED
+        return still == null
     }
 
     private suspend fun maintainLocked() {
+        if (left) { own = null; return }
         val pair = pairing() ?: run { own = null; return }
         if (!settleOwed(pair)) { own = null; return }
         if (!ownForCalls()) { own = null; return }
         if (own?.endpoint != pair.endpoint) { own = null; registrar.reset() }
         if ((own?.expiresAt ?: 0) - now() < SPRY_REGRANT_SECONDS) {
-            try { beforeGrant() } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (_: Exception) {}
-            own = try { client.grant(pair, roomId) } catch (e: SpryException) {
+            // A removal owed for this room since it was left goes first; until it is settled, no grant.
+            val clear = try { beforeGrant() } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (_: Exception) { false }
+            if (!clear) { own = null; problem = SPRY_REMOVAL_OWED; return }
+            own = try { client.grant(pair, roomId).also { held.set(pair.id) } } catch (e: SpryException) {
                 // 403 is the node's answer here to a pairing it does not hold: it was removed there.
                 if (e.status == 403) { problem = SPRY_DROPPED; onDropped() } else problem = e.message
                 null
@@ -664,6 +762,7 @@ class RoomSpry(
 
     /** The call servers for a call starting now, or empty when none answers. */
     suspend fun prepare(): List<IceServer> = lock.withLock {
+        if (left) return@withLock emptyList()
         problem = null
         if (pairing() != null) maintainLocked()
         refreshLogins()
@@ -681,23 +780,35 @@ class RoomSpry(
     private suspend fun refreshLogins() {
         val t = now()
         logins.entries.removeAll { it.value.expiresAt <= t }
-        val shared = shared()
-        for (offer in listOfNotNull(own, shared).distinctBy { it.token }) {
-            if (offer.expiresAt <= t || offer.token in withdrawn) continue
-            val id = offer.endpoint + ":" + offer.token
-            if ((logins[id]?.expiresAt ?: 0) - t > SPRY_RENEW_SECONDS) continue
-            val mine = offer.token == own?.token
-            try {
-                logins[id] = client.credentials(offer, key, shared = !mine)
-                if (!mine) voucher.redeemed(offer)
-            } catch (e: SpryException) {
-                problem = e.message
-                if (mine && e.status == 403) own = null
-            }
+        own?.let { login(it, mine = true, t) }
+        // A shared server whose login fails (its sharer stopped, or it is down) gives way to
+        // the next one this phone may use, in this same call, as KithMoot moves to the newest.
+        val tried = HashSet<String>()
+        while (true) {
+            val s = shared() ?: break
+            if (s.token == own?.token || !tried.add(id(s)) || login(s, mine = false, t)) break
         }
+        val shared = shared()
         val o = own
         if (o != null) for (v in voucher.due(listOf(shared), o.token, roster())) runCatching { client.vouch(v.offer, key, listOf(v.key)) }
         else for (v in voucher.due(listOf(shared), null, roster())) runCatching { client.vouch(v.offer, key, listOf(v.key)) }
+    }
+
+    /** A login for [offer], unless one still has long enough. False when the node refused or did not answer. */
+    private suspend fun login(offer: SpryOffer, mine: Boolean, t: Long): Boolean {
+        if (offer.expiresAt <= t || offer.token in withdrawn) return false
+        val id = id(offer)
+        if ((logins[id]?.expiresAt ?: 0) - t > SPRY_RENEW_SECONDS) return true
+        return try {
+            logins[id] = client.credentials(offer, key, shared = !mine)
+            if (!mine) { voucher.redeemed(offer); failing -= id }
+            true
+        } catch (e: SpryException) {
+            problem = e.message
+            if (mine && e.status == 403) own = null
+            if (!mine) { failing += id; if (e.status == 403) logins.remove(id) }
+            false
+        }
     }
 
     /** This phone's own server first, then the shared one. */
@@ -722,33 +833,50 @@ class RoomSpry(
      */
     suspend fun stopSharing(): Boolean = lock.withLock { removeOwnLocked() }
 
+    /**
+     * What this room owes the node once this phone stops holding its grant: the
+     * removal owed already, or the grant in hand, or, holding none in memory, the
+     * room's grant when this phone was handed one under [pair] (the token then
+     * unknown). Null when the phone never held one here: nothing is asked then,
+     * so no grant is made only to be removed.
+     */
+    private fun owing(pair: SpryPairing): String? =
+        owed.get() ?: own?.let { pair.id + ":" + it.token } ?: (pair.id + ":").takeIf { held.get() == pair.id }
+
     private suspend fun removeOwnLocked(): Boolean {
         val pair = pairing() ?: run { own = null; return true }
         // One already owed: settle it, and ask for nothing new.
         if (owed.get() != null) return settleOwed(pair)
-        val mine = own ?: try { client.grant(pair, roomId) } catch (e: SpryException) {
-            // 403: the node no longer holds the pairing, so it holds no grant made with it.
-            if (e.status == 403) return true
-            // Owed with the token unknown: no new grant here until the node has been asked and the grant removed.
-            owed.set(pair.id + ":")
-            return false
-        }
-        withdrawn += mine.token
+        val entry = owing(pair) ?: run { own = null; return true }
+        // Written before the node is asked: a request cancelled, or an app closed meanwhile, still owes it.
+        owed.set(entry)
+        own?.let { withdrawn += it.token }
         own = null; registrar.reset()
-        return try { client.removeGrant(pair, mine); true } catch (e: SpryException) {
-            if (e.status == 403) return true
-            // Kept, and asked again before any new grant here: until then the others keep access.
-            owed.set(pair.id + ":" + mine.token)
-            false
-        }
+        // Not confirmed: kept, and asked again before any new grant here; until then the others keep access.
+        return settleOwed(pair)
     }
 
     /**
-     * Leaving the room: the node is asked to drop this phone's grant for it, as
-     * when sharing stops (the grant asked for first when none is in memory).
-     * False when the node did not confirm: the removal is then owed, and the
-     * app keeps it after the room is gone, until it is settled. Decided
-     * 15 December 2026.
+     * Leaving the room: this phone stops here for good (nothing more is asked of
+     * the node for this room, by this object or a call it starts), and answers
+     * what the room still owes the node, for the app to keep and settle
+     * ([SpryLeftRooms]): `<pairing id>:<token>`, the token empty when unknown;
+     * null when nothing is owed. Asks the node nothing itself.
      */
-    suspend fun leave(): Boolean = lock.withLock { removeOwnLocked().also { own = null } }
+    suspend fun leave(): String? = lock.withLock {
+        left = true
+        val pair = pairing()
+        val entry = pair?.let(::owing)
+        own?.let { withdrawn += it.token }
+        own = null; registrar.reset()
+        entry
+    }
+
+    /** Forget, once the app has written down what [leave] answered, what this room owed. */
+    fun handedOver() { owed.set(null); held.set(null) }
+
+    /** The pairing is gone (unpaired): the node dropped its grants, so nothing is held or owed here. */
+    suspend fun unpaired() = lock.withLock {
+        own = null; registrar.reset(); owed.set(null); held.set(null)
+    }
 }

@@ -33,7 +33,8 @@ run; paths under `app/src/main/kotlin/dev/forgesworn/kithmoot/`):
 | Which descriptors count | The newest from each device, a tie to the larger event id, at most 256 (`session/RoomSession.kt` `onSpryDescriptor`) | Same: `RoomSpry.onSharedOffer` (until `e680213` it kept one per member) |
 | Stop sharing | Off on the phone first, then the node; `false` if not confirmed; 403 counts as removed (`SpryRoomAccess.kt:444-466`) | Same order and answers: `RoomSpry.stopSharing`. Differs after an unconfirmed removal: see below |
 | Unpair, node unreachable | Pairing kept, "could not be unpaired" (`ui/RoomViewModel.kt:2523-2540`) | Same: `AppGraph.unpairCallServer` |
-| Leaving a room | Not read | Asks the node to drop the room's grant; an unconfirmed removal is kept and settled later |
+| Which shared offer is used | The newest descriptor (`RoomSession.onSpryDescriptor`, `spryOffer`) | The one in use while its logins work, else the newest the phone may use: `RoomSpry.shared` |
+| Leaving a room | Not read | Asks the node to drop the room's grant; the removal is written down first and settled before any new grant in that room |
 
 **Where this branch differs from KithMoot, on purpose:**
 
@@ -44,7 +45,13 @@ run; paths under `app/src/main/kotlin/dev/forgesworn/kithmoot/`):
   while it stands. KithMoot marks the token withdrawn and asks for nothing
   more; this is what the shared-library plan settled on for the library.
 - **Stop sharing with no grant in memory asks the node for it first**, and
-  removes that; KithMoot answers as if there were nothing to remove.
+  removes that; KithMoot answers as if there were nothing to remove. Only
+  when this phone was handed a grant in that room under the same pairing
+  (`spry.held.<room>`): otherwise it asks nothing, so no grant is made only
+  to be removed.
+- **A shared server in use is kept while its logins work**, as before;
+  when a login fails, the newest other one the phone may use is tried in
+  the same call. KithMoot uses the newest descriptor.
 - **"Stop using".** A person can say no to a host they were using, and take
   it back (`spry.declined`). KithMoot keeps consents and has no way to
   withdraw one.
@@ -96,7 +103,8 @@ rule on a child's phone that stood here before:
 What the phone does now:
 
 - An offer the phone may not use is never contacted. A second offer does
-  not displace the one in use. A removed member's offer goes with them.
+  not displace the one in use while its logins work; when one fails, the
+  newest other one the phone may use is tried. A removed member's offer goes with them.
 - The person can stop using any server, and take that back. A child can
   stop using a guardian's server, and take that back; a child cannot say
   yes to anything else.
@@ -118,7 +126,7 @@ Code: `core/.../Spry.kt` (`mayUseCallServer`, `callServerChoice`,
 `kincludeOfferHost`, `childTypedServers`, `RoomSpry` `ownForCalls` and
 `guardians`); `core/.../Call.kt` (the notice); `core/.../Backup.kt`;
 `app/.../AppGraph.kt` (`myGuardians`, `mayUseCallServer`,
-`setUseCallServer`, `saveIceServers`, `leftRoom`, `settleLeftRooms`);
+`setUseCallServer`, `saveIceServers`, `leftRoom`);
 `app/.../ui/Chat.kt` and `ui/KithMootChat.kt` (`SharedCallServers`);
 `ui/Family.kt` (the typed servers).
 
@@ -130,6 +138,7 @@ Code: `core/.../Spry.kt` (`mayUseCallServer`, `callServerChoice`,
 `aPairingOnAChildsPhoneIsKeptOnlySoItCanBeRemoved`,
 `theMakerSharesAndAMemberWhoNeverPaired…`,
 `anotherMembersOfferDoesNotDisplaceTheOneInUse`,
+`aSharedServerThatStopsWorkingGivesWayToAnother`,
 `aMarkedCopyNamesNobodyAndTwoUnmarkedPublishersNameNobody`,
 `offersAreKeptPerDeviceSoAPersonsTwoPhonesNeitherHideNorUnnameTheirServer`,
 `BackupTest.alwaysRelayAndTheServersStoppedComeBack`.
@@ -184,23 +193,42 @@ told the node. Pairings left behind count against the node's limit of 16.
   limit). If it cannot be reached, the dialog says the server may still list
   this phone until it is removed there, and offers to forget anyway.
 - **Leaving a room** (a family room or a KithMoot room) asks the node to
-  drop the room's grant, asking for it first when none is in memory. If the
-  node does not confirm, the removal is kept after the room is gone
-  (`spry.left.<room>`, the token empty when it could not be learnt) and
-  settled at every start and before the phone asks for any new grant
-  (`AppGraph.leftRoom`, `settleLeftRooms`, `settleRoomRemoval`). Unpairing
+  drop the room's grant, asking for it first when none is in memory and
+  this phone was handed one there. What is owed is written down
+  (`spry.left.<room>`, the token empty when it is not known) before the
+  node is asked, and the leave runs to the end even when the screen that
+  asked closes. The room's call server stops for good: nothing more is
+  asked of the node for that room in this run, by it or by a screen still
+  open on the room. A removal owed is settled at every start and before
+  any new grant, and while one is owed for a room no grant is asked for
+  there (`SpryLeftRooms.clearFor`), so the node never renews the old grant
+  in place and a later settlement never removes a grant the room is using
+  (`AppGraph.leftRoom`, `SpryLeftRooms`, `settleRoomRemoval`). Unpairing
   clears it, since the node drops every grant with the pairing. Added after
-  the review at `4da30b5`; decided 15 December 2026.
+  the review at `4da30b5`; decided 15 December 2026; tightened after the
+  second review at `6024ea7`.
+- **Stopping sharing** writes the removal owed before the node is asked,
+  and runs to the end even when the screen that asked closes, so a
+  cancelled request leaves it owed, not forgotten.
 
 **Tested** (fake node): `turningSharingOffIsNotDoneUntilTheNodeConfirms`
 (off at once, not confirmed, the removal owed settled before the next
 grant), `aRemovalOwedOutlivesARestart`,
+`aStopCancelledMidRequestStillOwesTheRemoval`,
+`leavingARoomRemovesItsGrantOrKeepsTheRemovalOwed`,
+`aRoomLeftAsksTheNodeForNothingMore`,
+`aRoomStillOwingARemovalGetsNoNewGrantUntilItIsSettled` (left with the
+node away, back in the room: no grant while owed; then the old grant
+removed, a new one made, and a later settlement leaves it alone),
+`aPhoneThatNeverHeldAGrantHereAsksNothingWhenItStopsOrLeaves`,
 `stoppingSharingWithNoGrantInHandStillRemovesTheOneTheNodeHolds`,
 `aPairingTheNodeDroppedIsSaidAndUnpairingWaitsForTheNode`,
 `theNodesSixteenPairingsAreItsLimit`, `theFakeRemovesAsTheRealNodeDoes`.
 Against the real node: `RealSpryNodeTest` (a member refused once sharing
 is off and confirmed; the removal owed settled when the node is back).
-**Not tested:** the screens; `forget`.
+**Not tested:** the screens; `forget`; `AppGraph.leftRoom` itself (its
+records and the screen that stays open on a room left), which the phones
+can show.
 
 ## 3. Failures were silent
 
@@ -387,13 +415,15 @@ Read from the code, not measured.
 
 All on one machine, with JDK 21.
 
-- **At `3485259`, the full run:** `./gradlew :core:test :net:test
-  :app:compileDebugKotlin`, no flags, with `KINCLUDE_SPRY_NODE` and
-  `KINCLUDE_SPRY_RELAY` set so the real-node test ran in it. 87 tests: 82
-  passed, none failed, 5 skipped. The app compiled. The five skipped are
-  the same as on `main`: `KithMootCallWireTest` (1) and
-  `KithMootInteropTest` (3) need a KithMoot build, and
-  `PairingOverSocketsTest` (1) needs a live relay named.
+- **At the commit that fixes the second review's points, the full run:**
+  `./gradlew --rerun-tasks :core:test :net:test :app:compileDebugKotlin
+  :app:compileDebugAndroidTestKotlin`, with `KITHMOOT_DIR` (a KithMoot
+  build at `b8cb4d95`), `KINCLUDE_SPRY_NODE` and `KINCLUDE_SPRY_RELAY` set
+  (spry-turn at `b026973`, on this machine's loopback). 102 tests: 101
+  passed, none failed, 1 skipped. `KithMootCallWireTest` (1),
+  `KithMootInteropTest` (3) and `RealSpryNodeTest` (1) ran and passed. The
+  one skipped is `PairingOverSocketsTest`, which needs a live relay named.
+  The app and its device tests compiled.
 - **Earlier, at `866768c`:** two full runs each had one failure,
   `Nip46Test.anApprovalPageIsHandedOnAndTheRequestWaitsForTheRealAnswer`
   ("Your signer did not answer"), the timing test that also failed once in
@@ -401,8 +431,8 @@ All on one machine, with JDK 21.
   full run, including the one above; the machine's load average was about
   9 when it failed and about 3.5 when it passed. Read as flaky under load,
   not proved.
-- A test build (package `app.kinclude.callfix`, version 0.2.5) was made at
-  `24476f6` and not installed. It is stale and must be rebuilt before any
-  phone test.
-
-No phone was used and no screen was opened.
+- A test build of `335d04a` (package `app.kinclude.callfix`, version 0.2.5)
+  was tried on two phones without a call server: a child's phone refused a
+  `turn:` server, the direct-route notice showed and a call connected, and
+  a child left a room. Not shown there: asking first, the shared list,
+  pairing, restoring. Builds since need trying again.
