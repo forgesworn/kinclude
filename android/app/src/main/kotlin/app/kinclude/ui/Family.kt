@@ -277,6 +277,8 @@ private fun ThisPhone(graph: AppGraph, h: Household) {
     var relays by remember { mutableStateOf(graph.relays.joinToString("\n")) }
     var ice by remember { mutableStateOf(graph.iceServers.joinToString("\n")) }
     var forget by remember { mutableStateOf(false) }
+    var forgetting by remember { mutableStateOf<String?>(null) }
+    val forgetScope = rememberCoroutineScope()
     var backup by remember { mutableStateOf(false) }
     val npub = Npub.encode(h.me)
     Section("This phone")
@@ -323,11 +325,20 @@ private fun ThisPhone(graph: AppGraph, h: Household) {
     }
     OutlinedButton({ forget = true }, Modifier.fillMaxWidth(), colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error)) { Text("Forget this phone") }
     if (forget) AlertDialog(
-        onDismissRequest = { forget = false },
+        onDismissRequest = { if (forgetting != "asking") { forget = false; forgetting = null } },
         title = { Text("Forget this phone?") },
-        text = { Text("Your rooms and key are deleted from this phone. Only a backup can bring them back.") },
-        confirmButton = { TextButton({ forget = false; graph.forget() }) { Text("Forget") } },
-        dismissButton = { TextButton({ forget = false }) { Text("Cancel") } },
+        text = { Text(when (forgetting) {
+            "asking" -> "Telling your call server this phone is going…"
+            "unreached" -> "Your call server could not be reached, so it may still list this phone until you remove it there. Your rooms and key are deleted from this phone. Only a backup can bring them back."
+            else -> "Your rooms and key are deleted from this phone. Only a backup can bring them back."
+        }) },
+        confirmButton = { TextButton({
+            if (forgetting == "unreached") { forget = false; forgetting = null; graph.forget() }
+            else { forgetting = "asking"; forgetScope.launch {
+                if (graph.tellCallServerForgotten()) { forget = false; forgetting = null; graph.forget() } else forgetting = "unreached"
+            } }
+        }, enabled = forgetting != "asking") { Text(if (forgetting == "unreached") "Forget anyway" else "Forget") } },
+        dismissButton = { TextButton({ forget = false; forgetting = null }, enabled = forgetting != "asking") { Text("Cancel") } },
     )
 }
 

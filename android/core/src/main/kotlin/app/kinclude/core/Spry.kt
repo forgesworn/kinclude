@@ -9,6 +9,7 @@ import dev.forgesworn.kithmoot.protocol.SPRY_GRANT_SECONDS
 import dev.forgesworn.kithmoot.protocol.SpryKey
 import dev.forgesworn.kithmoot.protocol.SpryDescriptor
 import dev.forgesworn.kithmoot.protocol.SpryOffer
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -140,9 +141,13 @@ class SpryClient(private val http: SpryHttp, private val now: () -> Long = { Sys
         val bytes = body.toString().toByteArray(Charsets.UTF_8)
         require(bytes.size <= 8192)
         val (status, text) = try { http.post(origin + path, bytes, authorization(origin + path, bytes, key)) }
-            // A request that ran out of time is a failure to say, not a cancellation: a timeout raised by
+            // A request that ran out of its own time is a failure to say, not a cancellation: a timeout raised by
             // withTimeout is a CancellationException, and passed on as one it would quietly end whatever asked.
-            catch (_: kotlinx.coroutines.TimeoutCancellationException) { throw SpryException(0) }
+            // The caller's own timeout, or the caller being cancelled, is still a cancellation.
+            catch (_: kotlinx.coroutines.TimeoutCancellationException) {
+                kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                throw SpryException(0)
+            }
             catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (_: Exception) { throw SpryException(0) }
         if (status !in 200..299) throw SpryException(if (status in 400..599) status else 0)
         return runCatching { require(text.length <= 8192); Json.parseToJsonElement(text).jsonObject }.getOrElse { throw SpryException(0) }

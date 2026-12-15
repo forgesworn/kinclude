@@ -79,13 +79,23 @@ class FakeSpry(val host: String = "node.example.org", var clock: Long = 1_800_00
             "/v1/grants" -> {
                 val id = s("pairing")!!
                 if (pairings[id] != signer) return refuse(403, "Spry is no longer paired. Pair it again.")
-                val g = grants.getOrPut(s("scope")!!) { Grant(token(), id, 0) }
+                // As spry-access renews: the grant for this pairing and scope, in place, same token, its keys kept;
+                // a new one only when none stands, and at most 64.
+                val key = id + ":" + s("scope")!!
+                if (key !in grants && grants.size >= 64) return refuse(429, "Spry is already helping too many calls.")
+                val g = grants.getOrPut(key) { Grant(token(), id, 0) }
                 g.expiresAt = clock + 30L * 86400
                 200 to buildJsonObject { put("v", 1); put("endpoint", endpoint); put("token", g.token); put("expiresAt", g.expiresAt) }.toString()
             }
             "/v1/grants/remove" -> {
-                val g = grants.values.firstOrNull { it.token == s("grant") && pairings[it.pairing] == signer } ?: return refuse(403, "Approval required.")
-                grants.values.remove(g); 200 to """{"removed":true}"""
+                // As spry-access removes: the pairing must be the signer's; a grant already gone is removed
+                // (answered as such); another pairing's grant is refused.
+                val id = s("pairing")
+                if (id == null || pairings[id] != signer) return refuse(403, "Approval required.")
+                val g = grants.values.firstOrNull { it.token == s("grant") }
+                if (g != null && g.pairing != id) return refuse(403, "Approval required.")
+                if (g != null) grants.values.remove(g)
+                200 to """{"removed":true}"""
             }
             "/v1/grants/devices" -> {
                 val g = grants.values.firstOrNull { it.token == s("grant") } ?: return refuse(403, "Call access has expired.")
@@ -158,6 +168,27 @@ class SpryTest {
         }) { node.clock }
         try { slow.pair(SpryPairLink.parse(node.pairingLink(), node.clock)); fail() }
         catch (e: SpryException) { assertEquals(0, e.status) }
+    }
+
+    @Test fun aCallersOwnTimeoutStaysACancellation() = runBlocking {
+        val slow = SpryClient(object : SpryHttp {
+            override suspend fun post(url: String, body: ByteArray, authorization: String): Pair<Int, String> {
+                kotlinx.coroutines.delay(5_000); return 200 to "{}"
+            }
+        }) { node.clock }
+        val answer = kotlinx.coroutines.withTimeoutOrNull(30) { slow.pair(SpryPairLink.parse(node.pairingLink(), node.clock)) }
+        assertEquals(null, answer)
+    }
+
+    @Test fun theFakeRemovesAsTheRealNodeDoes() = runBlocking {
+        val pair = client.pair(SpryPairLink.parse(node.pairingLink(), node.clock))
+        val grant = client.grant(pair, "12".repeat(32))
+        assertEquals("renewed in place, same token", grant.token, client.grant(pair, "12".repeat(32)).token)
+        client.removeGrant(pair, grant)
+        client.removeGrant(pair, grant) // already gone: answered as removed
+        val other = client.pair(SpryPairLink.parse(node.pairingLink(), node.clock))
+        val theirs = client.grant(other, "13".repeat(32))
+        try { client.removeGrant(pair, theirs); fail("removed another pairing's grant") } catch (e: SpryException) { assertEquals(403, e.status) }
     }
 
     @Test fun anExpiredOrForeignLinkIsRefusedBeforeAnyRequest() {

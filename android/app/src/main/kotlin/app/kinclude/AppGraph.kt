@@ -297,13 +297,20 @@ class AppGraph(private val context: Context) {
         backedUp() // after opening, so the rooms it counts are the ones the backup brought back
     }
 
+    /**
+     * Before forgetting the phone: tell its call server, while the pairing's key is
+     * still in hand, waiting up to 15 seconds. True when there is none or it
+     * confirmed. False means the server may still list this phone until its owner
+     * removes it there, and the person is told before they go on.
+     */
+    suspend fun tellCallServerForgotten(): Boolean {
+        val pair = spryPairing ?: return true
+        return kotlinx.coroutines.withTimeoutOrNull(15_000) { runCatching { spry.unpair(pair) }.isSuccess } ?: false
+    }
+
+    /** Delete everything on this phone. Call [tellCallServerForgotten] first. */
     fun forget() {
         pairingOffer?.cancel?.invoke(); pairingOffer = null
-        // Tell the call server too, while the pairing's key is still in hand. Forgetting does not
-        // wait on it: if the node cannot be reached the pairing stands there until its owner removes it.
-        spryPairing?.let { pair -> scope.launch { kotlinx.coroutines.withTimeoutOrNull(15_000) {
-            runCatching { spry.unpair(pair) }.onFailure { android.util.Log.w("Kinclude", "the call server was not told this phone is gone: ${it.message}") }
-        } } }
         roomCalls.values.forEach { c -> scope.launch { c.close() } }
         roomCalls.clear()
         _household.value?.close()

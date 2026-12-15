@@ -119,8 +119,8 @@ class RealSpryNodeTest {
     private val allowed = HashSet<String>()
     private var chosen = false
     private var dropped = 0
-    private fun room(pair: SpryPairing?, roomId: String, made: Boolean, who: String, rows: List<SpryRosterRow>, published: MutableList<SpryOffer>): RoomSpry {
-        val sk = Entropy.bytes(32)
+    private fun room(pair: SpryPairing?, roomId: String, made: Boolean, who: String, rows: List<SpryRosterRow>, published: MutableList<SpryOffer>,
+                     sk: ByteArray = Entropy.bytes(32)): RoomSpry {
         return RoomSpry(client, { pair }, roomId, sk, who, Schnorr.publicKeyHex(sk), made, { chosen }, { rows }, { emptySet() }, { published += it },
             mayUse = { host -> host != null && host in allowed }, onDropped = { dropped++ })
     }
@@ -176,11 +176,21 @@ class RealSpryNodeTest {
         try { client.unpair(pair); fail("unpaired without the node") } catch (_: SpryException) {}
         down = false
         assertTrue("its own server still carries its calls: ${dad.problem}", dad.prepare().isNotEmpty())
-        // And with the node there: confirmed.
+        assertFalse("the removal owed was settled first", dad.removalOwed())
+        // Shared again, a member given a login on it; then off with the node there: confirmed, and the node refuses that member.
+        val memberSk = Entropy.bytes(32)
+        val member = room(null, "22".repeat(32), made = false, "dd".repeat(32), rows, ArrayList(), memberSk)
+        rows += SpryRosterRow("dd".repeat(32), "d3", member.publicKey, false)
         chosen = true; dad.maintain(); chosen = false
+        val reshared = published.last()
+        assertTrue("a fresh grant, not the one withdrawn", reshared.token != shared.token)
+        member.hear(reshared, mumPk)
+        assertTrue("the member has a login: ${member.problem}", member.prepare().isNotEmpty())
         assertTrue(dad.stopSharing())
         assertTrue(dad.prepare().isNotEmpty())
-        assertTrue("the grant shared before is spent", published.count { it.token == shared.token } >= 1)
+        val later = room(null, "22".repeat(32), made = false, "dd".repeat(32), rows, ArrayList(), memberSk)
+        later.hear(reshared, mumPk)
+        assertTrue("the node no longer gives the member a login", later.prepare().isEmpty())
 
         // The owner removes the pairing at the node: the phone is told it was dropped, and can then unpair.
         owner("/v1/pairings/remove", buildJsonObject { put("id", pair.id) })
