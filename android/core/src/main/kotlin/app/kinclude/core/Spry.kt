@@ -7,6 +7,7 @@ import dev.forgesworn.kithmoot.crypto.toHex
 import dev.forgesworn.kithmoot.protocol.Events
 import dev.forgesworn.kithmoot.protocol.SPRY_GRANT_SECONDS
 import dev.forgesworn.kithmoot.protocol.SpryKey
+import dev.forgesworn.kithmoot.protocol.SpryDescriptor
 import dev.forgesworn.kithmoot.protocol.SpryOffer
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.JsonArray
@@ -370,13 +371,16 @@ fun spryPublicKey(deviceSk: ByteArray): String = SpryKey.publicKeyHex(deviceSk)
 data class SharedCallServer(val host: String?, val where: String, val usable: Boolean)
 
 /**
- * The one participant whose own descriptor carries this offer unmarked, or
- * null when none or more than one does. A marked copy (`relayed`) names
- * nobody: it says nothing verifiable about who runs the server. KithMoot's
- * `spryOfferHost`, on the same inputs.
+ * The one participant whose devices' descriptors carry this offer unmarked,
+ * or null when none or more than one person's do. Several devices of one
+ * person name that person. A marked copy (`relayed`) names nobody: it says
+ * nothing verifiable about who runs the server. KithMoot's `spryOfferHost`
+ * (`media/SpryMemberRelay.kt`), unchanged, on the same inputs: the newest
+ * descriptor from each device.
  */
-fun spryOfferHost(descriptors: Map<String, SpryOffer>, endpoint: String, token: String): String? =
-    descriptors.filterValues { it.endpoint == endpoint && it.token == token && !it.relayed }.keys.singleOrNull()
+fun spryOfferHost(descriptors: List<SpryDescriptor>, endpoint: String, token: String): String? =
+    descriptors.filter { it.offer.endpoint == endpoint && it.offer.token == token && !it.offer.relayed }
+        .map { it.participant }.toSet().singleOrNull()
 
 /**
  * Whether a device may use the call server the member [host] runs. Using one
@@ -498,8 +502,8 @@ class RoomSpry(
     private val voucher = SpryVoucher(device, publicKey, now)
     private val lock = kotlinx.coroutines.sync.Mutex()
     private var own: SpryOffer? = null
-    /** The newest descriptor from each member, marked copies included, in the order they first published. */
-    private val offers = LinkedHashMap<String, SpryOffer>()
+    /** The newest descriptor from each device, with its event id, marked copies included, in the order they first published. As KithMoot's session keeps them. */
+    private val offers = LinkedHashMap<String, Pair<SpryDescriptor, String>>()
     /** The offer this phone last used (endpoint and token), so another cannot displace it. */
     @Volatile private var using: String? = null
     private val withdrawn = HashSet<String>()
@@ -509,11 +513,21 @@ class RoomSpry(
 
     fun sharing(): Boolean = pairing() != null && (madeHere || chosen())
 
-    /** A descriptor the room carries, published by [from]: that member's own offer, or their marked copy of another's. */
-    fun onSharedOffer(offer: SpryOffer, from: String) {
+    /**
+     * A descriptor the room carries, from one device: its member's own offer, or
+     * their marked copy of another's. Kept per device, the newest by `updatedAt`
+     * (a tie goes to the larger event id), at most 256 devices: KithMoot's
+     * `RoomSession.onSpryDescriptor`.
+     */
+    fun onSharedOffer(d: SpryDescriptor, eventId: String) {
+        val offer = d.offer
         if (offer.token in withdrawn || runCatching { spryHttpsEndpoint(offer.endpoint) }.isFailure) return
         if (own?.token == offer.token) return
-        synchronized(offers) { offers[from] = offer }
+        synchronized(offers) {
+            val old = offers[d.device]
+            val newer = old == null || d.updatedAt > old.first.updatedAt || d.updatedAt == old.first.updatedAt && eventId > old.second
+            if (newer && (old != null || offers.size < 256)) offers[d.device] = d to eventId
+        }
     }
 
     private fun id(offer: SpryOffer) = offer.endpoint + ":" + offer.token
@@ -521,9 +535,10 @@ class RoomSpry(
     /** Each distinct offer on the table, with the member who runs it when the room can name one. */
     private fun live(): List<Pair<SpryOffer, String?>> = synchronized(offers) {
         val gone = removed(); val t = now()
-        offers.entries.removeAll { it.key in gone || it.value.expiresAt <= t }
-        offers.values.filter { it.token !in withdrawn && it.token != own?.token }.distinctBy(::id)
-            .map { it to spryOfferHost(offers, it.endpoint, it.token) }
+        offers.entries.removeAll { it.value.first.participant in gone || it.value.first.offer.expiresAt <= t }
+        val all = offers.values.map { it.first }
+        all.map { it.offer }.filter { it.token !in withdrawn && it.token != own?.token }.distinctBy(::id)
+            .map { it to spryOfferHost(all, it.endpoint, it.token) }
     }
 
     /** The servers shared here, for the screen. */

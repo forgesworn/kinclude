@@ -138,6 +138,12 @@ class SpryTest {
     private var dropped = 0
     private val mumPk = "aa".repeat(32)
 
+    /** A descriptor arriving from [device] of member [from], newer than anything that device sent before. */
+    private var heard = 0L
+    private fun RoomSpry.hear(offer: dev.forgesworn.kithmoot.protocol.SpryOffer, from: String, device: String = from) =
+        onSharedOffer(dev.forgesworn.kithmoot.protocol.SpryDescriptor(offer, from, ++heard, kotlinx.serialization.json.JsonArray(emptyList()),
+            kotlinx.serialization.json.JsonArray(emptyList()), device), "")
+
     @Test fun aPairingLinkIsClaimedAndRefusedTwice() = runBlocking {
         val link = node.pairingLink()
         val pair = client.pair(SpryPairLink.parse(link, node.clock))
@@ -178,7 +184,7 @@ class SpryTest {
         assertTrue("sealed once everyone present has a key", grant.sealed)
         assertTrue(kid.publicKey in grant.confirmed)
 
-        kid.onSharedOffer(published.single(), mumPk)
+        kid.hear(published.single(), mumPk)
         assertFalse("not used until the person agrees", kid.available())
         assertTrue(kid.prepare().isEmpty())
         assertEquals("and the node is never asked", 0, node.requests.count { it == "/v1/credentials" } - 1)
@@ -199,14 +205,14 @@ class SpryTest {
         rows += SpryRosterRow(mumPk, "d1", mum.publicKey, false)
         rows += SpryRosterRow("bb".repeat(32), "d2", kid.publicKey, false)
         mum.prepare()
-        kid.onSharedOffer(published.single(), mumPk)
+        kid.hear(published.single(), mumPk)
         agreed += mumPk
         assertTrue(kid.prepare().let { it.isNotEmpty() && it.all { s -> s.urls.contains(node.host) } })
 
         // Somebody else in the room offers their own node: it is listed, never contacted, and changes nothing.
         val theirs = elsewhere.grant(elsewhere.pair(SpryPairLink.parse(other.pairingLink(), node.clock)), roomId)
         val before = other.requests.size
-        kid.onSharedOffer(theirs, "cc".repeat(32))
+        kid.hear(theirs, "cc".repeat(32))
         assertTrue(kid.prepare().all { it.urls.contains(node.host) })
         assertEquals(before, other.requests.size)
         assertEquals(setOf(SharedCallServer(mumPk, node.host, true), SharedCallServer("cc".repeat(32), other.host, false)), kid.offered().toSet())
@@ -230,17 +236,46 @@ class SpryTest {
         agreed += mumPk; agreed += "cc".repeat(32)
 
         // Only a copy has arrived, from somebody who does not run the server: the room cannot say whose it is.
-        kid.onSharedOffer(offer.copy(relayed = true), "cc".repeat(32))
+        kid.hear(offer.copy(relayed = true), "cc".repeat(32))
         assertEquals(listOf(SharedCallServer(null, node.host, false)), kid.offered())
         assertFalse(kid.available())
 
         // Its owner's own descriptor names them, the copy beside it or not.
-        kid.onSharedOffer(offer, mumPk)
+        kid.hear(offer, mumPk)
         assertEquals(listOf(SharedCallServer(mumPk, node.host, true)), kid.offered())
 
         // An older client's unmarked copy makes two publishers: nobody is named.
-        kid.onSharedOffer(offer, "cc".repeat(32))
+        kid.hear(offer, "cc".repeat(32))
         assertEquals(listOf(SharedCallServer(null, node.host, false)), kid.offered())
+    }
+
+    @Test fun offersAreKeptPerDeviceSoAPersonsTwoPhonesNeitherHideNorUnnameTheirServer() = runBlocking {
+        val other = FakeSpry("other.example.org", node.clock)
+        val elsewhere = SpryClient(other) { node.clock }
+        val rows = ArrayList<SpryRosterRow>()
+        val roomId = "77".repeat(32)
+        val published = ArrayList<dev.forgesworn.kithmoot.protocol.SpryOffer>()
+        val (mum, _) = room(client.pair(SpryPairLink.parse(node.pairingLink(), node.clock)), roomId, made = true, { rows }, published)
+        val (kid, _) = room(null, roomId, made = false, { rows }, ArrayList(), who = "bb".repeat(32))
+        rows += SpryRosterRow(mumPk, "d1", mum.publicKey, false)
+        rows += SpryRosterRow("bb".repeat(32), "d2", kid.publicKey, false)
+        mum.prepare()
+        val first = published.single()
+        val second = elsewhere.grant(elsewhere.pair(SpryPairLink.parse(other.pairingLink(), node.clock)), roomId)
+
+        // One person, two phones, each publishing its own server: both stay listed, both named as theirs.
+        kid.hear(first, mumPk, device = "phone-1")
+        kid.hear(second, mumPk, device = "phone-2")
+        assertEquals(setOf(SharedCallServer(mumPk, node.host, false), SharedCallServer(mumPk, other.host, false)), kid.offered().toSet())
+
+        // Both phones publishing the same offer unmarked still name the one person.
+        kid.hear(first, mumPk, device = "phone-2")
+        assertEquals(listOf(SharedCallServer(mumPk, node.host, false)), kid.offered())
+
+        // An older descriptor from a device does not replace its newer one.
+        kid.onSharedOffer(dev.forgesworn.kithmoot.protocol.SpryDescriptor(second, mumPk, 0, kotlinx.serialization.json.JsonArray(emptyList()),
+            kotlinx.serialization.json.JsonArray(emptyList()), "phone-2"), "")
+        assertEquals(listOf(SharedCallServer(mumPk, node.host, false)), kid.offered())
     }
 
     private val me = "aa".repeat(32); private val mum = "bb".repeat(32); private val friend = "cc".repeat(32)
@@ -407,7 +442,7 @@ class SpryTest {
         rows += SpryRosterRow("aa".repeat(32), "d1", mum.publicKey, false)
         mum.prepare()
         val (stranger, _) = room(null, "22".repeat(32), made = false, { rows }, ArrayList(), who = "cc".repeat(32))
-        stranger.onSharedOffer(published.single(), mumPk)
+        stranger.hear(published.single(), mumPk)
         agreed += mumPk
         assertTrue(stranger.prepare().isEmpty())
         assertEquals(SPRY_SHARED_UNAVAILABLE, stranger.problem)

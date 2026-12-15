@@ -125,6 +125,12 @@ class RealSpryNodeTest {
             mayUse = { host -> host != null && host in allowed }, onDropped = { dropped++ })
     }
 
+    /** A descriptor arriving from [device] of member [from], newer than anything that device sent before. */
+    private var heard = 0L
+    private fun RoomSpry.hear(offer: dev.forgesworn.kithmoot.protocol.SpryOffer, from: String, device: String = from) =
+        onSharedOffer(dev.forgesworn.kithmoot.protocol.SpryDescriptor(offer, from, ++heard, kotlinx.serialization.json.JsonArray(emptyList()),
+            kotlinx.serialization.json.JsonArray(emptyList()), device), "")
+
     @Test fun pairingGrantsLoginsWithdrawalAndRefusalsAgainstTheRealNode() = runBlocking {
         assertEquals(0, pairings())
 
@@ -148,7 +154,7 @@ class RealSpryNodeTest {
         assertEquals(1, published.size)
 
         // A member who never paired: not used, and nothing asked, until the phone may use the maker's server.
-        kid.onSharedOffer(published.single(), mumPk)
+        kid.hear(published.single(), mumPk)
         assertEquals(listOf(SharedCallServer(mumPk, "node.example.org", false)), kid.offered())
         assertTrue(kid.prepare().isEmpty())
         allowed += mumPk
@@ -156,7 +162,7 @@ class RealSpryNodeTest {
 
         // A key nobody registered is refused by the sealed grant.
         val stranger = room(null, roomId, made = false, "cc".repeat(32), rows, ArrayList())
-        stranger.onSharedOffer(published.single(), mumPk)
+        stranger.hear(published.single(), mumPk)
         assertTrue(stranger.prepare().isEmpty())
 
         // Stop sharing with the node away: off on the phone, not confirmed, and not locked out of its own server after.

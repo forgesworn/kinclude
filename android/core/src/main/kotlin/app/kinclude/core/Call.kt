@@ -348,7 +348,7 @@ class RoomCall(
         if (ev.pubkey == c.device) return
         val d = decodeSpryDescriptor(ev, e, c.roomId, c.now(), null) ?: return
         if (!c.admits(d.participant)) return
-        spry?.onSharedOffer(d.offer, d.participant)
+        spry?.onSharedOffer(d, ev.id)
     }
 
     /** Put this phone's call server in the room, for the others to use. */
