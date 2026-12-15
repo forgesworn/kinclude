@@ -206,8 +206,15 @@ class KincludeRoom(private val opts: RoomOptions) : CallRoom {
     /** Why each newcomer was last left waiting: reported once per change, not on every settle. */
     private val waitReasons = HashMap<String, String>()
     private val removals = ArrayList<Pair<String, String>>()
-    private class HeldCall(val r: CallRecord, val epoch: Int)
+    private class HeldCall(val r: CallRecord, val epoch: Int, val device: String, val ms: Long)
     private val callRecords = ArrayList<HeldCall>()
+    /** By second, then by the millisecond each says it was sent: a leave and a join in the same second keep their order. */
+    private val callOrder = compareBy<HeldCall>({ it.r.at }, { it.ms })
+    /** Epochs whose stored history has all arrived. */
+    private val historyIn = HashSet<Int>()
+    /** Whether this phone has written a join or a leave since the room was opened here. */
+    private var callWritten = false
+    private var staleJoinChecked = false
     private val devices = HashMap<String, LinkedHashMap<String, NostrEvent?>>()
     private val requests = LinkedHashSet<String>()
     private var lastRequest = 0L
@@ -386,7 +393,7 @@ class KincludeRoom(private val opts: RoomOptions) : CallRoom {
                 }
             }
             is Payload.Remove -> if (!lobby) removals += msg.participant to k.target
-            is Payload.Call -> if (!lobby) callRecords += HeldCall(CallRecord(msg.participant, k.call, k.join, k.video, msg.sentAt), epoch)
+            is Payload.Call -> if (!lobby) callRecords += HeldCall(CallRecord(msg.participant, k.call, k.join, k.video, msg.sentAt), epoch, msg.device, msg.sentAtMs ?: msg.sentAt * 1000)
         }
         if (!lobby && msg.retracts != null) {
             val target = messages[msg.retracts]
@@ -446,7 +453,22 @@ class KincludeRoom(private val opts: RoomOptions) : CallRoom {
         val s = epochs[n] ?: opened[n] ?: return
         val id = deriveEpoch(RoomEpoch(n, s)).id
         raw.remove(id)?.forEach { seen.remove(it.id); onEvent(it) }
-        mainSubs[n] = opts.transport.subscribe(listOf(Filter.of(KIND_CHAT, d = id)), ::deliver)
+        mainSubs[n] = opts.transport.subscribe(listOf(Filter.of(KIND_CHAT, d = id)), ::deliver) { scope.launch { historyIn += n; queueSettle() } }
+    }
+
+    /**
+     * A join this phone wrote and never followed with a leave: the app stopped
+     * mid-call (a crash, or the system closing it). Once the room's history is
+     * in, the leave is written now, so the room stops saying a call is on.
+     * Only this phone's own join: the same person may be on the call from
+     * another phone.
+     */
+    private suspend fun closeStaleJoin() {
+        if (staleJoinChecked || callWritten || mainSubs.isEmpty() || !mainSubs.keys.all { it in historyIn }) return
+        staleJoinChecked = true
+        val mine = callRecords.filter { it.r.participant == me && belongs(it.epoch, me, it.r.at) }.maxWithOrNull(callOrder) ?: return
+        if (!mine.r.join || mine.device != device || mine.r.at < now() - CALL_RECORD_HOURS * 3600) return
+        runCatching { writeCall(mine.r.call, join = false, video = mine.r.video) }.onFailure { staleJoinChecked = false }
     }
 
     private fun advance() {
@@ -535,6 +557,7 @@ class KincludeRoom(private val opts: RoomOptions) : CallRoom {
 
     private suspend fun settle() {
         val s = head()?.state ?: return
+        closeStaleJoin()
         if (me in s.readers && current < s.epoch) requestEpoch()
         escrowDuty(s)
         if (authoritySk != null) authorityDuty()
@@ -834,8 +857,13 @@ class KincludeRoom(private val opts: RoomOptions) : CallRoom {
     override suspend fun recordedCall(): String? = view().call?.id
 
     suspend fun postCall(call: String, join: Boolean, video: Boolean) = withContext(engine) {
+        callWritten = true
+        writeCall(call, join, video)
+    }
+
+    private suspend fun writeCall(call: String, join: Boolean, video: Boolean): String {
         val who = opts.name ?: "Someone"
-        post(Payload.Call(call, join, video), lobby = false, if (join) "$who joined the ${if (video) "video" else "voice"} call." else "$who left the call.")
+        return post(Payload.Call(call, join, video), lobby = false, if (join) "$who joined the ${if (video) "video" else "voice"} call." else "$who left the call.")
     }
 
     // ------------------------------------------------------------ views
@@ -859,7 +887,7 @@ class KincludeRoom(private val opts: RoomOptions) : CallRoom {
                 }, invitee in issued)
         }
         val openable = s?.children?.filter { c -> family.isGuardian(me, c.pk) && escrows["${c.pk}:${s.epoch}"]?.copies?.any { it.first == me } == true }?.map { it.pk } ?: emptyList()
-        val log = callRecords.filter { belongs(it.epoch, it.r.participant, it.r.at) }.map { it.r }.sortedBy { it.at }
+        val log = callRecords.filter { belongs(it.epoch, it.r.participant, it.r.at) }.sortedWith(callOrder).map { it.r }
         val latest = LinkedHashMap<String, CallRecord>().also { m -> log.forEach { m[it.participant] = it } }
         val joined = latest.values.filter { it.join && it.at >= now() - CALL_RECORD_HOURS * 3600 }.sortedByDescending { it.at }
         val call = joined.firstOrNull()?.let { newest -> CallNow(newest.call, joined.filter { it.call == newest.call }) }

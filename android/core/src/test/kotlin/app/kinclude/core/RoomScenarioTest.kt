@@ -1,6 +1,7 @@
 package app.kinclude.core
 
 import dev.forgesworn.kithmoot.crypto.Entropy
+import dev.forgesworn.kithmoot.crypto.toHex
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -12,6 +13,25 @@ import org.junit.Test
 /** The TypeScript scenario tests (`test/scenario.test.ts`), in Kotlin. */
 class RoomScenarioTest {
     private fun texts(v: RoomView) = v.messages.map { it.text }
+
+    @Test fun aJoinLeftOpenByACrashIsClosedWhenThePhoneComesBack() = runBlocking {
+        val relay = newRelay()
+        val mum = adult("Mum")
+        val phone = Entropy.bytes(32)
+        val first = KincludeRoom.create(RoomOptions(relay.connect(), mum.signer, "Mum", RoomSecrets("", ""), phone, now = now, requestEveryMs = 0), "Home")
+        quiet(relay, listOf(first))
+        first.postCall(Entropy.bytes(16).toHex(), join = true, video = false)
+        quiet(relay, listOf(first))
+        assertTrue(first.view().call != null)
+        val secrets = first.secrets()
+        first.close() // the app stops mid-call: no leave is written
+        val again = KincludeRoom(RoomOptions(relay.connect(), mum.signer, "Mum", secrets, phone, now = now, requestEveryMs = 0))
+        again.start()
+        quiet(relay, listOf(again))
+        assertNull("the room no longer says a call is on", again.view().call)
+        assertEquals(listOf(true, false), again.view().callLog.map { it.join })
+        again.close()
+    }
 
     @Test fun familyRoomWithDualApproval() = runBlocking {
         val relay = newRelay()

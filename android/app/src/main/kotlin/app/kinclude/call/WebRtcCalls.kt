@@ -6,6 +6,7 @@ import app.kinclude.core.CallEnvironment
 import app.kinclude.core.IceServer
 import app.kinclude.core.LocalMedia
 import app.kinclude.core.PeerConnectionPort
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonObject
@@ -137,6 +138,21 @@ class WebRtcCalls(private val context: Context, private val log: (String) -> Uni
         override var onStateChange: (() -> Unit)? = null
         @Volatile private var remoteSet = false
 
+        /**
+         * Once closed, the native connection is freed, and touching it again
+         * crashes the app outright. Every use from the call's side goes through
+         * [live], which holds the same lock as [close]: either it finishes before
+         * the connection is freed, or it sees it closed and leaves it alone.
+         * WebRTC's own callbacks only read [closed]: they run on WebRTC's
+         * signalling thread, which a close waits for, so they cannot outlive it.
+         */
+        @Volatile private var closed = false
+        private val lock = Any()
+        private inline fun <T> live(otherwise: T, use: (PeerConnection) -> T): T = synchronized(lock) { if (closed) otherwise else use(pc) }
+        private fun gone(): Nothing = throw CancellationException("the connection is closed")
+        /** WebRTC fails what was pending when the connection closed: that work is cancelled, not an error. */
+        private fun failure(error: String): Exception = if (closed) CancellationException("the connection is closed") else IllegalStateException(error)
+
         private fun configuration(servers: List<IceServer>) = PeerConnection.RTCConfiguration(servers.map { s ->
             PeerConnection.IceServer.builder(s.urls).apply {
                 s.username?.let { setUsername(it) }
@@ -153,7 +169,7 @@ class WebRtcCalls(private val context: Context, private val log: (String) -> Uni
                 override fun onSignalingChange(state: PeerConnection.SignalingState?) = Unit
                 override fun onIceConnectionChange(state: PeerConnection.IceConnectionState?) {
                     log("ice ${state?.name?.lowercase()}")
-                    if (state == PeerConnection.IceConnectionState.CONNECTED || state == PeerConnection.IceConnectionState.COMPLETED) logRoute()
+                    if (!closed && (state == PeerConnection.IceConnectionState.CONNECTED || state == PeerConnection.IceConnectionState.COMPLETED)) logRoute()
                 }
                 override fun onIceCandidateError(event: IceCandidateErrorEvent?) {
                     event?.let { log("call server ${it.url} refused: ${it.errorCode} ${it.errorText}") }
@@ -196,7 +212,7 @@ class WebRtcCalls(private val context: Context, private val log: (String) -> Uni
                 (if (relayOnly) " (relay only)" else ""))
         }
 
-        override fun attach(local: LocalMedia?) { attached = local as Local?; apply(offering = false) }
+        override fun attach(local: LocalMedia?) { attached = local as Local?; live(Unit) { apply(offering = false) } }
 
         /**
          * Put the attached media on the connection's sections: the microphone on the
@@ -239,27 +255,27 @@ class WebRtcCalls(private val context: Context, private val log: (String) -> Uni
         private suspend fun create(offer: Boolean): String = suspendCancellableCoroutine { k ->
             val observer = object : SdpObserver {
                 override fun onCreateSuccess(d: SessionDescription?) { if (k.isActive) k.resume(d!!.description) }
-                override fun onCreateFailure(error: String?) { if (k.isActive) k.resumeWithException(IllegalStateException(error ?: "create failed")) }
+                override fun onCreateFailure(error: String?) { if (k.isActive) k.resumeWithException(failure(error ?: "create failed")) }
                 override fun onSetSuccess() = Unit
                 override fun onSetFailure(error: String?) = Unit
             }
-            if (offer) pc.createOffer(observer, MediaConstraints()) else pc.createAnswer(observer, MediaConstraints())
+            live(false) { if (offer) it.createOffer(observer, MediaConstraints()) else it.createAnswer(observer, MediaConstraints()); true } || gone()
         }
 
         private suspend fun set(local: Boolean, type: String, sdp: String) = suspendCancellableCoroutine<Unit> { k ->
             val observer = object : SdpObserver {
                 override fun onSetSuccess() { if (k.isActive) k.resume(Unit) }
-                override fun onSetFailure(error: String?) { if (k.isActive) k.resumeWithException(IllegalStateException(error ?: "set failed")) }
+                override fun onSetFailure(error: String?) { if (k.isActive) k.resumeWithException(failure(error ?: "set failed")) }
                 override fun onCreateSuccess(d: SessionDescription?) = Unit
                 override fun onCreateFailure(error: String?) = Unit
             }
             val desc = SessionDescription(SessionDescription.Type.fromCanonicalForm(type), sdp)
             log("${if (local) "this phone's" else "the other phone's"} $type: ${sdpShape(sdp)}")
-            if (local) pc.setLocalDescription(observer, desc) else pc.setRemoteDescription(observer, desc)
+            live(false) { if (local) it.setLocalDescription(observer, desc) else it.setRemoteDescription(observer, desc); true } || gone()
         }
 
-        override suspend fun createOffer(): String { apply(offering = true); return create(offer = true) }
-        override suspend fun createAnswer(): String { apply(offering = false); return create(offer = false) }
+        override suspend fun createOffer(): String { live(false) { apply(offering = true); true } || gone(); return create(offer = true) }
+        override suspend fun createAnswer(): String { live(false) { apply(offering = false); true } || gone(); return create(offer = false) }
         override suspend fun setLocal(type: String, sdp: String) = set(true, type, sdp)
         override suspend fun setRemote(type: String, sdp: String) { set(false, type, sdp); remoteSet = true; remote = sdp }
         @Volatile private var remote: String? = null
@@ -268,19 +284,23 @@ class WebRtcCalls(private val context: Context, private val log: (String) -> Uni
         override suspend fun addIceCandidate(json: String) {
             val o = Json.parseToJsonElement(json).jsonObject
             log("received ${typeOf(o.getValue("candidate").jsonPrimitive.content)}")
-            pc.addIceCandidate(IceCandidate(o["sdpMid"]?.jsonPrimitive?.content, o["sdpMLineIndex"]?.jsonPrimitive?.int ?: 0, o.getValue("candidate").jsonPrimitive.content))
+            val candidate = IceCandidate(o["sdpMid"]?.jsonPrimitive?.content, o["sdpMLineIndex"]?.jsonPrimitive?.int ?: 0, o.getValue("candidate").jsonPrimitive.content)
+            live(Unit) { it.addIceCandidate(candidate) }
         }
 
-        override val signaling: String get() = pc.signalingState().name.lowercase().replace('_', '-')
+        override val signaling: String get() = live("closed") { it.signalingState().name.lowercase().replace('_', '-') }
         override fun setIceServers(servers: List<IceServer>) {
-            if (!pc.setConfiguration(configuration(servers))) log("call servers not taken")
+            if (!live(true) { it.setConfiguration(configuration(servers)) }) log("call servers not taken")
         }
-        override fun restartIce() { log("ice restart"); pc.restartIce() }
+        override fun restartIce() { live(Unit) { log("ice restart"); it.restartIce() } }
         override suspend fun rollback() = set(true, "rollback", "")
 
         override val hasRemote: Boolean get() = remoteSet
-        override val state: String get() = pc.connectionState().name.lowercase()
-        override fun close() { runCatching { pc.close(); pc.dispose() } }
+        override val state: String get() = live("closed") { it.connectionState().name.lowercase() }
+        override fun close() {
+            synchronized(lock) { if (closed) return; closed = true }
+            runCatching { pc.close(); pc.dispose() }
+        }
     }
 
     companion object {
