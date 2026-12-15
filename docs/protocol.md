@@ -368,21 +368,29 @@ Credentials are fetched only for a call, renewed when 90 seconds remain,
 and only from the host that granted them; the address must be public HTTPS.
 Unpairing asks the node to drop the pairing, which drops every grant made
 with it; the phone keeps the pairing, and its key, until the node confirms.
-Leaving a room does not yet ask the node to drop that room's grant: it
-stands until it runs out, at most 30 days after it was last renewed.
+Leaving a room asks the node to drop that room's grant; when it does not
+confirm, the removal is kept after the room is gone and asked again at
+every start and before the phone asks the node for any new grant.
 
 Whoever runs a call server sees the internet address of every phone that
-uses it: on each login, and as the relay. A server another member shares is
-therefore used only while the phone may use **that member's** server, by
-KithMoot's rule: the member is the one unmarked publisher of the offer (a
-copy marked `relayed` names nobody); with "Always relay calls" off, yes,
-without asking; with it on, only after a one-time choice naming that
-member, kept on the phone. The member named is the one who shares the
-server, not necessarily whoever runs it, who may be outside the call and
-the room, and sees the phone's address all the same. An offer the phone
-may not use is never contacted, and a later offer does not displace the one
-in use. A child's phone does not follow that rule: as built it uses only a
-server one of its own guardians runs. The child rule is not settled.
+uses it: on each login, and as the relay. The member a shared server is
+named for is the one person whose devices publish the offer unmarked (a
+copy marked `relayed` names nobody; the newest descriptor from each device
+counts), or, beside another member's unmarked copy, a guardian of the
+phone's person, if exactly one; not necessarily whoever runs it, who may be
+outside the call and the room, and sees the phone's address all the same.
+An adult's phone uses another member's server, or one nobody can be named
+for, only after a one-time choice naming that member or that address, kept
+on the phone, whatever "Always relay calls" says, in family rooms and
+KithMoot rooms alike. A child's phone uses only a server one of its own
+guardians shares, by the signed family links, without asking; nothing
+else, and none nobody can be named for. It never pairs with a server of
+its own (one paired before is kept only to be removed), and of typed
+servers it keeps only `stun:` lines. An offer the phone may not use is
+never contacted, and a later offer does not displace the one in use. When
+"Always relay calls" is off, the call screen says the call can go directly
+between the phones. A backup keeps "Always relay calls" and the servers the
+person stopped using.
 
 Stopping sharing takes effect on the phone at once; the node is then asked
 to drop the grant, and when it does not confirm the phone says the others

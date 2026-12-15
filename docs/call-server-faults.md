@@ -27,12 +27,13 @@ run; paths under `app/src/main/kotlin/dev/forgesworn/kithmoot/`):
 
 | Part | KithMoot | This branch |
 |---|---|---|
-| Per-host check | `media/SpryRoomAccess.kt:193` `mayUse(host)`, rule `media/SpryMemberRelay.kt:58` `memberRelayAllowed` | Same shape: `RoomSpry(mayUse = …)`; the rule is copied unchanged as `memberRelayAllowed` in `Spry.kt` |
-| Who "host" is | The one member whose devices publish the offer unmarked (`spryOfferHost`, `SpryMemberRelay.kt:34`), not necessarily whoever runs the server; a marked copy names nobody | Same: `spryOfferHost` in `Spry.kt`, on the same inputs |
+| Per-host check | `media/SpryRoomAccess.kt:193` `mayUse(host)`, rule `media/SpryMemberRelay.kt:58` `memberRelayAllowed` | Same place: `RoomSpry(mayUse = …)`, also given the server's address. **Different rule** since the owner's decisions of 15 December: `mayUseCallServer`; see below |
+| Where a choice is kept | On the device, once per host member, for every room (`SpryConsentStore`) | Same, plus a choice per address for a server nobody can be named for: `spry.consent`, entries `<me>:<host>` or `<me>:@<address>` |
+| Who "host" is | The one member whose devices publish the offer unmarked (`spryOfferHost`, `SpryMemberRelay.kt:34`), not necessarily whoever runs the server; a marked copy names nobody | `spryOfferHost` in `Spry.kt`, the same; then `kincludeOfferHost` names a guardian of the phone's person when two people publish it unmarked |
 | Which descriptors count | The newest from each device, a tie to the larger event id, at most 256 (`session/RoomSession.kt` `onSpryDescriptor`) | Same: `RoomSpry.onSharedOffer` (until `e680213` it kept one per member) |
-| Where a choice is kept | On the device, once per host member, for every room (`SpryConsentStore`) | Same: `spry.consent`, entries `<me>:<host>` |
 | Stop sharing | Off on the phone first, then the node; `false` if not confirmed; 403 counts as removed (`SpryRoomAccess.kt:444-466`) | Same order and answers: `RoomSpry.stopSharing`. Differs after an unconfirmed removal: see below |
 | Unpair, node unreachable | Pairing kept, "could not be unpaired" (`ui/RoomViewModel.kt:2523-2540`) | Same: `AppGraph.unpairCallServer` |
+| Leaving a room | Not read | Asks the node to drop the room's grant; an unconfirmed removal is kept and settled later |
 
 **Where this branch differs from KithMoot, on purpose:**
 
@@ -47,6 +48,12 @@ run; paths under `app/src/main/kotlin/dev/forgesworn/kithmoot/`):
 - **"Stop using".** A person can say no to a host they were using, and take
   it back (`spry.declined`). KithMoot keeps consents and has no way to
   withdraw one.
+- **An adult's phone always asks** before using another member's server,
+  or one nobody can be named for; KithMoot does not ask when "Always relay
+  calls" is off. Decided by the owner, 15 December 2026.
+- **A guardian's own unmarked offer** is named beside another member's
+  unmarked copy, where KithMoot names nobody. Decided by the owner, 15
+  December 2026.
 - **A child's phone** does not use KithMoot's rule at all; see below.
 
 ## 1. A shared call server was taken from anyone in the room
@@ -56,64 +63,70 @@ server; the last offer replaced the one before; nobody was asked. Every
 call then asked that member's node for a login, so its owner saw the
 phone's internet address. A child's phone did the same.
 
-**Now, on an adult's phone, KithMoot's rule:**
+**Decided by the owner, 15 December 2026** (Kinclude's rules are the
+owner's). These replace KithMoot's rule on an adult's phone and the working
+rule on a child's phone that stood here before:
 
-- With "Always relay calls" **off**, a member's server is used without
-  asking. Whoever runs it sees the phone's address on every login, and that
-  may be someone outside the call and the room. **This is
-  the reviewer's claim 3 still standing for that case**, by the KithMoot maintainer's
-  request to match KithMoot; see the questions below.
-- With it **on**, a member's server is used only after a one-time choice
-  naming that member, kept on the phone for every room.
-- A server the room cannot attribute to one member (only a marked copy has
-  arrived, or two members publish it unmarked) is not used with it on.
+1. **Who a child's guardians are:** whoever the signed family links say
+   (`FamilyGraph.guardiansOf`: both links signed, an unlink ends them), the
+   same source the rooms' own rules read. Not the pairing list.
+2. **A child's phone reaches no server a guardian does not run.** It uses a
+   server one of its own guardians shares, without asking, whatever "Always
+   relay calls" says; nothing else, and none nobody can be named for. Of
+   typed servers it keeps only `stun:` lines, and says which lines it
+   refused and why. It cannot pair; a pairing made before this is kept only
+   so it can be removed, never used for a call, never put first, never
+   shared.
+3. **An adult's phone asks first.** Another member's server, or one nobody
+   in the room can be named for, is used only after a one-time choice
+   naming that member or that address, whatever "Always relay calls" says,
+   in family rooms and KithMoot rooms alike. KithMoot uses a member's
+   server without asking when "Always relay calls" is off; Kinclude no
+   longer does, so the reviewer's third claim is closed for that case too.
+4. **The direct-route notice** is shown whenever "Always relay calls" is
+   off, not only after a call server failed.
+5. **A guardian's own unmarked offer beats anyone else's copy of it**: when
+   more than one person publishes an offer unmarked, a guardian of the
+   phone's person among them, if exactly one, is named.
+6. **A backup keeps** "Always relay calls" and the servers the person said
+   to stop using.
+7. **Leaving a room** asks the node to drop that room's grant, and an
+   unconfirmed removal is kept after the room is gone (see section 2).
+
+What the phone does now:
+
 - An offer the phone may not use is never contacted. A second offer does
   not displace the one in use. A removed member's offer goes with them.
+- The person can stop using any server, and take that back. A child can
+  stop using a guardian's server, and take that back; a child cannot say
+  yes to anything else.
+- Choices are kept on the phone, once per member, or per address when
+  nobody can be named (`callServerChoice`: the member, or `@` and the host
+  name), for every room.
 
-Code: `core/.../Spry.kt` (`RoomSpry.onSharedOffer`, `live`, `shared`,
-`offered`, `spryOfferHost`, `memberRelayAllowed`); `core/.../Call.kt`
-(`onDescriptor` passes on who published); `app/.../AppGraph.kt`
-(`mayUseCallServer`, `setUseCallServer`); `app/.../ui/Chat.kt`
-(`SharedCallServers`, in the room's people list).
+Not built: a guardian approving another host for a child, and anything
+particular to *Nearly grown*. Under the decisions above a child's phone,
+at any tier, uses only a guardian's server.
 
-**A child's phone: the KithMoot maintainer's view of 14 December 2026, built here as the
-working rule. Not yet a decision with both names on it.** His rule: a guardian's own server without asking; any
-other member's only after a guardian approves that host, sent privately to
-the child's phone; the child can always stop using or sharing, but cannot
-pair a node or start sharing; at *Nearly grown* the child decides like an
-adult, with guardians told.
+Code: `core/.../Spry.kt` (`mayUseCallServer`, `callServerChoice`,
+`kincludeOfferHost`, `childTypedServers`, `RoomSpry` `ownForCalls` and
+`guardians`); `core/.../Call.kt` (the notice); `core/.../Backup.kt`;
+`app/.../AppGraph.kt` (`myGuardians`, `mayUseCallServer`,
+`setUseCallServer`, `saveIceServers`, `leftRoom`, `settleLeftRooms`);
+`app/.../ui/Chat.kt` and `ui/KithMootChat.kt` (`SharedCallServers`);
+`ui/Family.kt` (the typed servers).
 
-Built now (`AppGraph.mayUseCallServer`, and the screens):
-
-- a server one of the child's own guardians runs is used without asking,
-  whatever "Always relay calls" says;
-- any other host is refused. **There is no way yet for a guardian to
-  approve one**, so a child's phone simply cannot use a non-guardian's
-  server;
-- the child can stop using a guardian's server, and take that back;
-- a child's phone shows no pairing box; one already paired can only unpair.
-  It does not share in rooms it made, and the share switch shows only when
-  sharing is already on, to turn it off.
-
-Not built, waiting on the owner and KithMoot's maintainer agreeing the rule: the
-guardian's approval and *Nearly grown*. The private path exists: a
-guardian's phone already sends a child's phone gift wraps addressed to the
-child phone's own inbox key (`Household.onWrap`, `FORWARD_RUMOR_KIND`), and
-the child's signer is never asked for NIP-44. It would take a new message
-of that kind carrying the guardian's whole list of approved hosts, a list
-per guardian on the child's phone, a guardian's screen, and a second
-message the other way so a guardian learns what is on offer.
-
-**Tested** (fake node): `theMakerSharesAndAMemberWhoNeverPaired…`,
+**Tested** (fake node and pure functions):
+`anAdultsPhoneAsksBeforeUsingAnyoneElsesServer`, `stopUsingOverridesAConsent`,
+`aChildsPhoneUsesOnlyAGuardiansServer`, `aPhoneNotKnownToBeAnAdultsIsAChilds`,
+`aGuardiansOwnUnmarkedOfferBeatsAnotherMembersCopy`,
+`aChildsPhoneKeepsOnlyStunLinesTyped`,
+`aPairingOnAChildsPhoneIsKeptOnlySoItCanBeRemoved`,
+`theMakerSharesAndAMemberWhoNeverPaired…`,
 `anotherMembersOfferDoesNotDisplaceTheOneInUse`,
 `aMarkedCopyNamesNobodyAndTwoUnmarkedPublishersNameNobody`,
-`theHostCheckIsKithMootsRule`.
-The rule itself is a pure function, `mayUseCallServer(CallServerChooser,
-host)` in `Spry.kt`, tested case by case: `anAdultsPhoneFollowsKithMootsRule`,
-`stopUsingOverridesAConsentAndTheNoQuestionCase`,
-`aChildsPhoneUsesOnlyAGuardiansServer` (a guardian's yes; anyone else's no,
-relay-only on or off, even if consented; a guardian's the child stopped
-using, no; no guardian, none), `aPhoneNotKnownToBeAnAdultsIsAChilds`.
+`offersAreKeptPerDeviceSoAPersonsTwoPhonesNeitherHideNorUnnameTheirServer`,
+`BackupTest.alwaysRelayAndTheServersStoppedComeBack`.
 
 **Which phones count as an adult's.** A household file with its kind
 missing reads as an adult's (`HouseholdJson.kt`, `kind == "child"`), which
@@ -122,9 +135,9 @@ and the household both say so; anything unknown or disputed is a child's
 (`knownAdult` in `Spry.kt`, tested in `onlyAPhoneBothRecordsCallAnAdultsIsOne`).
 The rule does not depend on the oversight tier.
 
-**Not tested:** the lines in `AppGraph` that read the two records and the
-person's choices and hand them to the rule; the screens; two phones for
-real.
+**Not tested:** the lines in `AppGraph` that read the two records, the
+family links and the person's choices and hand them to the rule; the
+screens; two phones for real.
 
 ## 2. Withdrawing could report success when it had failed
 
@@ -164,10 +177,14 @@ told the node. Pairings left behind count against the node's limit of 16.
 - Forgetting the phone tells the node first and waits for it (15 second
   limit). If it cannot be reached, the dialog says the server may still list
   this phone until it is removed there, and offers to forget anyway.
-- **Leaving a room does not ask the node to drop that room's grant.**
-  `RoomSpry.leave` is called only when unpairing (where the node drops every
-  grant with the pairing anyway). A room left behind keeps its grant until
-  it runs out, at most 30 days after it was last renewed. Not changed here.
+- **Leaving a room** (a family room or a KithMoot room) asks the node to
+  drop the room's grant, asking for it first when none is in memory. If the
+  node does not confirm, the removal is kept after the room is gone
+  (`spry.left.<room>`, the token empty when it could not be learnt) and
+  settled at every start and before the phone asks for any new grant
+  (`AppGraph.leftRoom`, `settleLeftRooms`, `settleRoomRemoval`). Unpairing
+  clears it, since the node drops every grant with the pairing. Added after
+  the review at `4da30b5`; decided 15 December 2026.
 
 **Tested** (fake node): `turningSharingOffIsNotDoneUntilTheNodeConfirms`
 (off at once, not confirmed, the removal owed settled before the next
@@ -330,17 +347,17 @@ kithmoot-android `main` `83733c1d`; the node is
    renews a room's grant in place, and its token is derived from the
    pairing and scope (`lib.rs:525`, `grant_token`; `lib.rs:950-955`), so the
    next grant looks to be the same token, still marked withdrawn until the
-   app restarts. That is the reviewer's fault 2 in KithMoot. Kinclude
-   un-withdraws a token that comes back as its own.
+   app restarts. That is the reviewer's fault 2 in KithMoot. Kinclude now
+   keeps the removal owed and asks again before any new grant there.
 4. **No question with relay-only off.** With "Hide my IP address" off,
    KithMoot uses any member's relay without asking
    (`media/SpryMemberRelay.kt:58`), so that member's node sees the phone's
    address on every login. That is the reviewer's claim 3 with relay-only
-   off. Kinclude matches KithMoot on an adult's phone, as asked. Should
-   either app always ask?
-5. **The child rule.** With two guardians, is one approval enough? And does
-   a child's phone report to its guardians each server offered to it? Both
-   "a guardian approves that host first" and "guardians told" need that.
+   off. **Answered for Kinclude:** the owner decided on 15 December 2026
+   that Kinclude always asks. Whether KithMoot should is KithMoot's.
+5. **The child rule.** **Answered for Kinclude** by the owner's decisions
+   of 15 December 2026: a child's phone uses only a guardian's server, so
+   there is no approval of another host to count, nor anything to report.
 
 ## How often a phone asks the node (unchanged by this branch)
 
