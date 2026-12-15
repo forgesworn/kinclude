@@ -426,6 +426,27 @@ interface SpryRemovalOwed {
     fun set(value: String?)
 }
 
+/**
+ * Settle one grant removal owed for [roomId] under [pair], as `<pairing id>:<token>`
+ * (the token empty when it was never learnt: the node is then asked for the room's
+ * grant, which it hands back, and that is removed). Answers what is still owed
+ * (null when nothing is) and the token now removed, if one was. A removal owed
+ * under another pairing went with that pairing; a 403 means the node holds
+ * nothing left to remove. Used by a room's [RoomSpry], and for rooms the phone
+ * has left, at start-up and before any new grant.
+ */
+suspend fun settleRoomRemoval(client: SpryClient, pair: SpryPairing, roomId: String, entry: String, now: Long): Pair<String?, String?> {
+    if (entry.substringBefore(':') != pair.id) return null to null
+    var token = entry.substringAfter(':', "")
+    return try {
+        if (token.isEmpty()) token = client.grant(pair, roomId).token
+        client.removeGrant(pair, SpryOffer(pair.endpoint, token, now + 1))
+        null to token
+    } catch (e: SpryException) {
+        if (e.status == 403) null to token.ifEmpty { null } else (pair.id + ":" + token) to null
+    }
+}
+
 /** A removal owed kept in memory only: for tests, and for a room with nowhere to keep it. */
 class MemoryRemovalOwed : SpryRemovalOwed {
     @Volatile private var value: String? = null
@@ -536,6 +557,8 @@ class RoomSpry(
     private val ownForCalls: () -> Boolean = { true },
     /** This phone's person's guardians, whose own unmarked offer names them even beside another's unmarked copy. */
     private val guardians: () -> Set<String> = { emptySet() },
+    /** Run before this phone asks the node for a new grant: the app settles removals owed for rooms it has left. */
+    private val beforeGrant: suspend () -> Unit = {},
 ) {
     private val key = roomSpryKey(deviceSk)
     val publicKey: String = spryPublicKey(deviceSk)
@@ -612,19 +635,11 @@ class RoomSpry(
      */
     private suspend fun settleOwed(pair: SpryPairing): Boolean {
         val entry = owed.get() ?: return true
-        val id = entry.substringBefore(':'); var token = entry.substringAfter(':')
-        // A removal owed under another pairing went with that pairing.
-        if (id != pair.id) { owed.set(null); return true }
-        return try {
-            // Token not known: the node hands back the room's grant, which is then removed at once.
-            if (token.isEmpty()) { token = client.grant(pair, roomId).token; owed.set(pair.id + ":" + token) }
-            client.removeGrant(pair, SpryOffer(pair.endpoint, token, now() + 1))
-            withdrawn += token
-            owed.set(null); true
-        } catch (e: SpryException) {
-            // 403: the node no longer holds the pairing, or the grant is not this pairing's: nothing left to remove.
-            if (e.status == 403) { owed.set(null); true } else { problem = SPRY_REMOVAL_OWED; false }
-        }
+        val (left, removed) = settleRoomRemoval(client, pair, roomId, entry, now())
+        removed?.let { withdrawn += it }
+        owed.set(left)
+        if (left != null) problem = SPRY_REMOVAL_OWED
+        return left == null
     }
 
     private suspend fun maintainLocked() {
@@ -633,6 +648,7 @@ class RoomSpry(
         if (!ownForCalls()) { own = null; return }
         if (own?.endpoint != pair.endpoint) { own = null; registrar.reset() }
         if ((own?.expiresAt ?: 0) - now() < SPRY_REGRANT_SECONDS) {
+            try { beforeGrant() } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (_: Exception) {}
             own = try { client.grant(pair, roomId) } catch (e: SpryException) {
                 // 403 is the node's answer here to a pairing it does not hold: it was removed there.
                 if (e.status == 403) { problem = SPRY_DROPPED; onDropped() } else problem = e.message
@@ -704,32 +720,35 @@ class RoomSpry(
      * none: it is asked for this room's grant first, which hands back the one
      * it has, and that is removed. False when it cannot be asked.
      */
-    suspend fun stopSharing(): Boolean = lock.withLock {
-        val pair = pairing() ?: return@withLock true
+    suspend fun stopSharing(): Boolean = lock.withLock { removeOwnLocked() }
+
+    private suspend fun removeOwnLocked(): Boolean {
+        val pair = pairing() ?: run { own = null; return true }
         // One already owed: settle it, and ask for nothing new.
-        if (owed.get() != null) return@withLock settleOwed(pair)
+        if (owed.get() != null) return settleOwed(pair)
         val mine = own ?: try { client.grant(pair, roomId) } catch (e: SpryException) {
             // 403: the node no longer holds the pairing, so it holds no grant made with it.
-            if (e.status == 403) return@withLock true
+            if (e.status == 403) return true
             // Owed with the token unknown: no new grant here until the node has been asked and the grant removed.
             owed.set(pair.id + ":")
-            return@withLock false
+            return false
         }
         withdrawn += mine.token
         own = null; registrar.reset()
-        try { client.removeGrant(pair, mine); true } catch (e: SpryException) {
-            if (e.status == 403) return@withLock true
+        return try { client.removeGrant(pair, mine); true } catch (e: SpryException) {
+            if (e.status == 403) return true
             // Kept, and asked again before any new grant here: until then the others keep access.
             owed.set(pair.id + ":" + mine.token)
             false
         }
     }
 
-    /** Leaving the room: drop this phone's grant for it. False when there was
-     *  one and the node did not confirm it gone: it then stands until it expires. */
-    suspend fun leave(): Boolean = lock.withLock {
-        val pair = pairing(); val mine = own
-        own = null
-        if (pair == null || mine == null) true else runCatching { client.removeGrant(pair, mine) }.isSuccess
-    }
+    /**
+     * Leaving the room: the node is asked to drop this phone's grant for it, as
+     * when sharing stops (the grant asked for first when none is in memory).
+     * False when the node did not confirm: the removal is then owed, and the
+     * app keeps it after the room is gone, until it is settled. Decided
+     * 15 December 2026.
+     */
+    suspend fun leave(): Boolean = lock.withLock { removeOwnLocked().also { own = null } }
 }

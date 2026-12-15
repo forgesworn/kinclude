@@ -127,10 +127,11 @@ class AppGraph(private val context: Context) {
         val pair = spryPairing ?: return
         spry.unpair(pair)
         // The node dropped every grant made with the pairing, so no removal is owed any more.
-        prefs.all.keys.filter { it.startsWith("spry.owed.") }.let { keys -> prefs.edit().apply { keys.forEach(::remove) }.apply() }
-        roomCalls.values.forEach { c -> runCatching { c.spry?.leave() } }
+        prefs.all.keys.filter { it.startsWith("spry.owed.") || it.startsWith("spry.left.") }.let { keys -> prefs.edit().apply { keys.forEach(::remove) }.apply() }
         kotlinx.coroutines.withContext(Dispatchers.IO) { spryFile.delete() }
         pairingCache = null; spryDropped = false
+        // With the pairing gone, each room only puts down what it held: nothing more is asked of the node.
+        roomCalls.values.forEach { c -> runCatching { c.spry?.leave() } }
         changed()
     }
     private val otherPools = java.util.concurrent.CopyOnWriteArrayList<RelayPool>()
@@ -214,6 +215,8 @@ class AppGraph(private val context: Context) {
         h.start()
         _household.value = h
         KincludeService.start(context)
+        // Grant removals still owed for rooms this phone left: asked again at every start.
+        scope.launch { runCatching { settleLeftRooms() } }
         changed()
     }
 
@@ -342,7 +345,7 @@ class AppGraph(private val context: Context) {
         store.delete()
         spryFile.delete(); pairingCache = null
         prefs.edit().remove("spry.dropped").apply()
-        prefs.all.keys.filter { it.startsWith("spry.share.") || it.startsWith("spry.owed.") }.let { keys -> prefs.edit().apply { keys.forEach(::remove) }.remove("spry.consent").remove("spry.declined").apply() }
+        prefs.all.keys.filter { it.startsWith("spry.share.") || it.startsWith("spry.owed.") || it.startsWith("spry.left.") }.let { keys -> prefs.edit().apply { keys.forEach(::remove) }.remove("spry.consent").remove("spry.declined").apply() }
         prefs.edit().remove("backup.at").remove("backup.rooms").apply()
         _household.value = null
         changed()
@@ -362,10 +365,54 @@ class AppGraph(private val context: Context) {
                         override fun set(value: String?) { prefs.edit().apply { if (value == null) remove("spry.owed.${room.roomId}") else putString("spry.owed.${room.roomId}", value) }.apply() }
                     },
                     ownForCalls = { !isChild },
-                    guardians = { myGuardians })
+                    guardians = { myGuardians },
+                    beforeGrant = { settleLeftRooms() })
                 c.watch()
             }
         }
+    }
+
+    /**
+     * This phone left [roomId]: its call stops, and the node is asked to drop the room's
+     * grant, the others' keys on it. If the node does not confirm, the removal is kept
+     * (`spry.left.<room>`, as `<pairing id>:<token>`, the token empty when it could not
+     * be learnt) and settled at start-up and before this phone asks for any new grant.
+     * Decided 15 December 2026.
+     */
+    suspend fun leftRoom(roomId: String) {
+        val c = synchronized(roomCalls) { roomCalls.remove(roomId) }
+        prefs.edit().remove("spry.share.$roomId").apply()
+        val pair = spryPairing
+        val s = c?.spry
+        if (pair != null) {
+            if (s != null) {
+                runCatching { s.leave() }
+                // What the room's own record still owes moves to the record of rooms left.
+                prefs.getString("spry.owed.$roomId", null)?.let { prefs.edit().putString("spry.left.$roomId", it).remove("spry.owed.$roomId").apply() }
+            } else {
+                val entry = prefs.getString("spry.owed.$roomId", null) ?: (pair.id + ":")
+                prefs.edit().remove("spry.owed.$roomId").putString("spry.left.$roomId", entry).apply()
+                settleLeftRooms()
+            }
+        }
+        c?.let { scope.launch { it.close() } }
+        changed()
+    }
+
+    private val leftRoomsLock = kotlinx.coroutines.sync.Mutex()
+
+    /** Settle the grant removals owed for rooms this phone has left. */
+    suspend fun settleLeftRooms() {
+        val pair = spryPairing ?: return
+        if (!leftRoomsLock.tryLock()) return
+        try {
+            val now = System.currentTimeMillis() / 1000
+            for (key in prefs.all.keys.filter { it.startsWith("spry.left.") }) {
+                val entry = prefs.getString(key, null) ?: continue
+                val (left, _) = app.kinclude.core.settleRoomRemoval(spry, pair, key.removePrefix("spry.left."), entry, now)
+                prefs.edit().apply { if (left == null) remove(key) else putString(key, left) }.apply()
+            }
+        } finally { leftRoomsLock.unlock() }
     }
 
     /** Whether this phone can start a call here: a TURN server typed in, its own paired server, or one shared in the room. */

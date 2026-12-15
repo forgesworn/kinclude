@@ -117,7 +117,7 @@ fun KithMootChatScreen(graph: AppGraph, roomId: String, back: () -> Unit, call: 
         onDismissRequest = { leaving = false },
         title = { Text("Leave ${v.name}?") },
         text = { Text("This phone forgets the room. You can join again with its link.") },
-        confirmButton = { TextButton({ scope.launch { h.leaveKithMoot(roomId); graph.changed(); leaving = false; back() } }) { Text("Leave") } },
+        confirmButton = { TextButton({ scope.launch { h.leaveKithMoot(roomId); graph.leftRoom(roomId); leaving = false; back() } }) { Text("Leave") } },
         dismissButton = { TextButton({ leaving = false }) { Text("Stay") } },
     )
 }

@@ -433,6 +433,44 @@ class SpryTest {
         assertEquals("nothing more is published", 1, published.size)
     }
 
+    @Test fun leavingARoomRemovesItsGrantOrKeepsTheRemovalOwed() = runBlocking {
+        val pair = client.pair(SpryPairLink.parse(node.pairingLink(), node.clock))
+        val rows = ArrayList<SpryRosterRow>()
+        val kept = MemoryRemovalOwed()
+        var settledFirst = 0
+        fun fresh(id: String) = RoomSpry(client, { pair }, id, Entropy.bytes(32), mumPk, "dd".repeat(32), true, { chosen }, { rows }, { emptySet() },
+            { }, { node.clock }, mayUse = { _, _ -> false }, owed = kept, beforeGrant = { settledFirst++ })
+
+        // The node there: the grant goes.
+        val here = fresh("31".repeat(32)); here.maintain()
+        assertEquals("the app's rooms-left settlement runs before a new grant", 1, settledFirst)
+        assertEquals(1, node.grants.size)
+        assertTrue(here.leave())
+        assertTrue(node.grants.isEmpty())
+
+        // The node away: the removal is owed, and settles once the node is back, with the room gone.
+        val away = fresh("32".repeat(32)); away.maintain()
+        node.down = true
+        assertFalse(away.leave())
+        node.down = false
+        val entry = kept.get()!!
+        assertEquals(1, node.grants.size)
+        assertEquals(null to node.grants.values.single().token, settleRoomRemoval(client, pair, "32".repeat(32), entry, node.clock))
+        assertTrue(node.grants.isEmpty())
+    }
+
+    @Test fun aRoomLeftWithItsTokenUnknownIsStillSettled() = runBlocking {
+        val pair = client.pair(SpryPairLink.parse(node.pairingLink(), node.clock))
+        val grant = client.grant(pair, "33".repeat(32))
+        node.down = true
+        val (stillOwed, _) = settleRoomRemoval(client, pair, "33".repeat(32), pair.id + ":", node.clock)
+        assertEquals("unanswered: still owed, token still unknown", pair.id + ":", stillOwed)
+        node.down = false
+        assertEquals(null to grant.token, settleRoomRemoval(client, pair, "33".repeat(32), pair.id + ":", node.clock))
+        assertTrue(node.grants.isEmpty())
+        assertEquals("one owed under another pairing went with it", null to null, settleRoomRemoval(client, pair, "33".repeat(32), "other:abc", node.clock))
+    }
+
     @Test fun aRemovalOwedOutlivesARestart() = runBlocking {
         val pair = client.pair(SpryPairLink.parse(node.pairingLink(), node.clock))
         val rows = ArrayList<SpryRosterRow>()

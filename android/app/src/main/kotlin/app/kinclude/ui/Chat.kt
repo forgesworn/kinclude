@@ -370,7 +370,7 @@ private fun PeopleSheet(graph: AppGraph, h: Household, room: KincludeRoom, v: Ro
                 }
                 if (v.creator != h.me && v.role != null && v.role != MemberRole.GUARDIAN) {
                     Spacer(Modifier.size(4.dp))
-                    TextButton({ scope.launch { room.remove(h.me); close() } }, colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) { Text("Leave this room") }
+                    TextButton({ scope.launch { room.remove(h.me); graph.leftRoom(room.roomId); close() } }, colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) { Text("Leave this room") }
                 }
             }
         },
