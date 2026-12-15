@@ -1,9 +1,11 @@
 package app.kinclude.core
 
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -49,8 +51,10 @@ class CallTest {
         private var made = 0
         override suspend fun createOffer(): String { committed = attached; return "offer:$id:${made++}" }
         override suspend fun createAnswer(): String { committed = attached; return "answer:$id:${made++}" }
+        var onNextOffer: (suspend () -> Unit)? = null
         override suspend fun setLocal(type: String, sdp: String) {
             signaling = if (type == "offer") "have-local-offer" else "stable"
+            if (type == "offer") onNextOffer?.let { onNextOffer = null; it() }
             onIceCandidate?.invoke("{\"candidate\":\"cand:$id\"}")
         }
         override suspend fun setRemote(type: String, sdp: String) {
@@ -204,15 +208,22 @@ class CallTest {
         val dadCall = call(h.dadRoom, dadEnv)
         samCall.join(withVideo = false); settle(h)
         dadCall.join(withVideo = false); both(h, samCall, dadCall)
+        settle(h)
+        val sams = samEnv.pcs.single(); val dads = dadEnv.pcs.single()
+        // The initial negotiation can itself cross. Count only the rollbacks during renewal.
+        val before = sams.rollbacks + dads.rollbacks
+        // Neither offer can leave its phone until the other has a local offer too.
+        val samReady = CompletableDeferred<Unit>(); val dadReady = CompletableDeferred<Unit>()
+        sams.onNextOffer = { samReady.complete(Unit); dadReady.await() }
+        dads.onNextOffer = { dadReady.complete(Unit); samReady.await() }
         val fresh = listOf(IceServer("turn:node.example:3478", "1300:a", "y"))
-        coroutineScope {
+        withTimeout(10_000) {
             launch { samCall.updateIceServers(fresh) }
             launch { dadCall.updateIceServers(fresh) }
         }
         settle(h)
-        val sams = samEnv.pcs.single(); val dads = dadEnv.pcs.single()
         assertEquals("both restarted", listOf(1, 1), listOf(sams.restarts, dads.restarts))
-        assertEquals("one phone gave way", 1, sams.rollbacks + dads.rollbacks)
+        assertEquals("one phone gave way during renewal", 1, sams.rollbacks + dads.rollbacks - before)
         assertEquals("crossed offers settle", listOf("stable", "stable"), listOf(sams.signaling, dads.signaling))
         assertEquals(listOf("Dad"), connectedTo(samCall))
         assertEquals(listOf("Sam"), connectedTo(dadCall))
