@@ -388,11 +388,12 @@ fun spryOfferHost(descriptors: List<SpryDescriptor>, endpoint: String, token: St
         .map { it.participant }.toSet().singleOrNull()
 
 /**
- * Whether a device may use the call server the member [host] runs. Using one
- * shows that member this device's internet address. Without "Always relay
- * calls" the address is in the call's candidates anyway, so yes; with it,
- * only after a one-time choice naming them ([consented]), or when the host is
- * this person. A server the room cannot attribute to one member is not used.
+ * Whether a device may use the call server the member [host] shares as their
+ * own. Using one shows whoever runs it this device's internet address, and
+ * that may be someone outside the call and the room. Without "Always relay
+ * calls", yes, without asking; with it, only after a one-time choice naming
+ * the member ([consented]), or when the host is this person. A server the
+ * room cannot attribute to one member is not used.
  * KithMoot's `memberRelayAllowed`, unchanged, so both apps can take it from
  * one place later.
  */
@@ -448,7 +449,7 @@ fun knownAdult(identitySaysChild: Boolean?, householdSaysChild: Boolean?): Boole
 
 /**
  * Kinclude's answer to the per-host check: whether this phone may use the
- * call server the member [host] runs (null: nobody can be named).
+ * call server the member [host] shares as their own (null: nobody can be named).
  *
  * - A host the person said to stop using is never used.
  * - An adult's phone: KithMoot's rule, [memberRelayAllowed].

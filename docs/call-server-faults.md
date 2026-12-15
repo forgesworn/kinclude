@@ -28,17 +28,22 @@ run; paths under `app/src/main/kotlin/dev/forgesworn/kithmoot/`):
 | Part | KithMoot | This branch |
 |---|---|---|
 | Per-host check | `media/SpryRoomAccess.kt:193` `mayUse(host)`, rule `media/SpryMemberRelay.kt:58` `memberRelayAllowed` | Same shape: `RoomSpry(mayUse = …)`; the rule is copied unchanged as `memberRelayAllowed` in `Spry.kt` |
-| Who "host" is | The member who runs the server: the one unmarked publisher of the offer (`spryOfferHost`, `SpryMemberRelay.kt:34`); a marked copy names nobody | Same: `spryOfferHost` in `Spry.kt` |
+| Who "host" is | The one member whose devices publish the offer unmarked (`spryOfferHost`, `SpryMemberRelay.kt:34`), not necessarily whoever runs the server; a marked copy names nobody | Same: `spryOfferHost` in `Spry.kt`, on the same inputs |
+| Which descriptors count | The newest from each device, a tie to the larger event id, at most 256 (`session/RoomSession.kt` `onSpryDescriptor`) | Same: `RoomSpry.onSharedOffer` (until `e680213` it kept one per member) |
 | Where a choice is kept | On the device, once per host member, for every room (`SpryConsentStore`) | Same: `spry.consent`, entries `<me>:<host>` |
-| Stop sharing | Off on the phone first, then the node; `false` if not confirmed; 403 counts as removed (`SpryRoomAccess.kt:444-466`) | Same: `RoomSpry.stopSharing` |
+| Stop sharing | Off on the phone first, then the node; `false` if not confirmed; 403 counts as removed (`SpryRoomAccess.kt:444-466`) | Same order and answers: `RoomSpry.stopSharing`. Differs after an unconfirmed removal: see below |
 | Unpair, node unreachable | Pairing kept, "could not be unpaired" (`ui/RoomViewModel.kt:2523-2540`) | Same: `AppGraph.unpairCallServer` |
 
 **Where this branch differs from KithMoot, on purpose:**
 
 - **A 403 on unpair counts as unpaired.** The node answers 403 when it no
   longer holds the pairing. KithMoot treats that as a failure.
-- **A withdrawn token that comes back as the phone's own is un-withdrawn**
-  (`RoomSpry.maintainLocked`).
+- **A removal the node did not confirm is kept and asked again** before any
+  new grant in that room, through a restart, and its token stays withdrawn
+  while it stands. KithMoot marks the token withdrawn and asks for nothing
+  more; this is what the shared-library plan settled on for the library.
+- **Stop sharing with no grant in memory asks the node for it first**, and
+  removes that; KithMoot answers as if there were nothing to remove.
 - **"Stop using".** A person can say no to a host they were using, and take
   it back (`spry.declined`). KithMoot keeps consents and has no way to
   withdraw one.
@@ -54,7 +59,8 @@ phone's internet address. A child's phone did the same.
 **Now, on an adult's phone, KithMoot's rule:**
 
 - With "Always relay calls" **off**, a member's server is used without
-  asking: the phone's address is in the call's candidates anyway. **This is
+  asking. Whoever runs it sees the phone's address on every login, and that
+  may be someone outside the call and the room. **This is
   the reviewer's claim 3 still standing for that case**, by the KithMoot maintainer's
   request to match KithMoot; see the questions below.
 - With it **on**, a member's server is used only after a one-time choice
@@ -135,27 +141,43 @@ told the node. Pairings left behind count against the node's limit of 16.
 - `RoomSpry.stopSharing`, in KithMoot's order: sharing is off on the phone
   at once, then the node is asked. It returns false when the node did not
   confirm, and the screen (`ShareCallServer` in `ui/Chat.kt`) says the
-  others may still be able to call through it until their access runs out.
-- `RoomSpry.maintainLocked`: a grant that comes back with a token withdrawn
-  earlier is this phone's own again, so it cannot lock itself out.
+  others may still be able to call through it until it does.
+- **A removal owed** (after the review at `dc8779f`). The node renews a
+  room's grant in place for 30 days with the others' keys still on it, so
+  asking for a grant straight after an unconfirmed removal gave them
+  another 30 days. Now the removal is kept per room in the phone's
+  preferences (`SpryRemovalOwed`), so it outlives a restart, and is asked
+  again before the phone asks that node for anything new in that room. The
+  token is never taken back while it stands. When the phone could not even
+  learn its grant's token, the removal is kept with the token unknown, and
+  the grant is fetched and removed as soon as the node answers. The share
+  switch says while one is owed.
+- `stopSharing` with no grant in memory (after a restart, before the room's
+  first maintain, or after a grant request failed) used to answer true
+  without asking the node. It now asks for the room's grant (the node hands
+  back the one it has) and removes it.
 - `SpryClient.unpair` throws unless the node confirmed; a 403 counts as
   done. `AppGraph.unpairCallServer` keeps the key and stays paired on
   failure, and the settings screen says so. **There is no way to drop a
   pairing whose node is gone for good**, as in KithMoot; the first commit's
   "remove from this phone only" was taken out.
-- `AppGraph.forget` tells the node before the key is gone. It does not wait
-  for the answer (15 second limit), so a node that cannot be reached still
-  keeps the pairing; that is logged, not shown.
-- `RoomSpry.leave` returns whether the node confirmed. **Nothing uses the
-  answer yet:** leaving a room still does not say when the grant was left
-  behind. It expires on its own.
+- Forgetting the phone tells the node first and waits for it (15 second
+  limit). If it cannot be reached, the dialog says the server may still list
+  this phone until it is removed there, and offers to forget anyway.
+- **Leaving a room does not ask the node to drop that room's grant.**
+  `RoomSpry.leave` is called only when unpairing (where the node drops every
+  grant with the pairing anyway). A room left behind keeps its grant until
+  it runs out, at most 30 days after it was last renewed. Not changed here.
 
 **Tested** (fake node): `turningSharingOffIsNotDoneUntilTheNodeConfirms`
-(off at once, not confirmed, not locked out, then confirmed),
+(off at once, not confirmed, the removal owed settled before the next
+grant), `aRemovalOwedOutlivesARestart`,
+`stoppingSharingWithNoGrantInHandStillRemovesTheOneTheNodeHolds`,
 `aPairingTheNodeDroppedIsSaidAndUnpairingWaitsForTheNode`,
-`theNodesSixteenPairingsAreItsLimit`.
-**Not tested:** the screens; `forget`; whether the real node gives the same
-token when a grant is renewed (read from its code, not run).
+`theNodesSixteenPairingsAreItsLimit`, `theFakeRemovesAsTheRealNodeDoes`.
+Against the real node: `RealSpryNodeTest` (a member refused once sharing
+is off and confirmed; the removal owed settled when the node is back).
+**Not tested:** the screens; `forget`.
 
 ## 3. Failures were silent
 

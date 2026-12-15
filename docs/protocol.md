@@ -366,22 +366,31 @@ registers the others' `spryKey`s, at most two per person, sealing the grant
 once everyone present has one. Every request is NIP-98 (kind 27235).
 Credentials are fetched only for a call, renewed when 90 seconds remain,
 and only from the host that granted them; the address must be public HTTPS.
-Leaving or unpairing removes the grant and the pairing.
+Unpairing asks the node to drop the pairing, which drops every grant made
+with it; the phone keeps the pairing, and its key, until the node confirms.
+Leaving a room does not yet ask the node to drop that room's grant: it
+stands until it runs out, at most 30 days after it was last renewed.
 
 Whoever runs a call server sees the internet address of every phone that
 uses it: on each login, and as the relay. A server another member shares is
 therefore used only while the phone may use **that member's** server, by
 KithMoot's rule: the member is the one unmarked publisher of the offer (a
-copy marked `relayed` names nobody); with "Always relay calls" off the
-address is in the call's candidates anyway, so yes; with it on, only after
-a one-time choice naming that member, kept on the phone. An offer the phone
+copy marked `relayed` names nobody); with "Always relay calls" off, yes,
+without asking; with it on, only after a one-time choice naming that
+member, kept on the phone. The member named is the one who shares the
+server, not necessarily whoever runs it, who may be outside the call and
+the room, and sees the phone's address all the same. An offer the phone
 may not use is never contacted, and a later offer does not displace the one
 in use. A child's phone does not follow that rule: as built it uses only a
 server one of its own guardians runs. The child rule is not settled.
 
 Stopping sharing takes effect on the phone at once; the node is then asked
 to drop the grant, and when it does not confirm the phone says the others
-may keep access until it runs out. A phone stays paired, key kept, when the
+may keep access until it runs out. The removal is then kept, through a
+restart, and asked again before the phone asks that node for anything new
+in that room: the node renews a room's grant in place, with the others'
+keys still on it, so asking for a fresh one first would give their access
+another 30 days. A phone stays paired, key kept, when the
 node did not confirm its removal. A node that answers a grant request with
 403 no longer holds the pairing, and the phone says so.
 

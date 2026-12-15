@@ -428,7 +428,7 @@ internal fun ShareCallServer(graph: AppGraph, room: app.kinclude.core.CallRoom) 
     Row(verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
             Text("Share my call server here", fontWeight = FontWeight.SemiBold)
-            Text("Everyone in this room can then call through it. Turning it off stops their access within five minutes.",
+            Text("Everyone in this room can then call through it. Turning it off ends their access within five minutes once your call server confirms it.",
                 style = MaterialTheme.typography.bodySmall)
             problem?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
                 ?: fromGraph(graph, room.roomId, "removal-owed") { graph.callFor(room).spry?.removalOwed() == true }?.takeIf { it }?.let {
@@ -442,7 +442,7 @@ internal fun ShareCallServer(graph: AppGraph, room: app.kinclude.core.CallRoom) 
                 val confirmed = try { graph.setShareCallServer(room, next) }
                     catch (e: kotlinx.coroutines.CancellationException) { throw e }
                     catch (e: Exception) { false }
-                if (!confirmed) problem = "Sharing is off on this phone, but your call server did not confirm. The others may still be able to call through it until their access runs out."
+                if (!confirmed) problem = "Sharing is off on this phone, but your call server did not confirm. The others may still be able to call through it until it does. Kinclude will ask it again."
                 on = graph.sharesCallServer(room.roomId); busy = false
             }
         }, enabled = !busy && (on || graph.choosesCallServers))
@@ -465,13 +465,13 @@ internal fun SharedCallServers(graph: AppGraph, room: app.kinclude.core.CallRoom
         val who = host?.let(names)
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
-                Text(if (who != null) "$who shares a call server here" else "A call server is shared here", fontWeight = FontWeight.SemiBold)
+                Text(if (who != null) "A call server shared by $who" else "A call server is shared here", fontWeight = FontWeight.SemiBold)
                 Text(when {
-                    who == null && o.usable -> "Calls here can go through ${o.where}. Nobody in the room can be named as running it, and whoever does can see this phone's internet address."
-                    who == null -> "This phone does not use ${o.where}: nobody in the room can be named as running it."
-                    o.usable -> "Your calls here can go through ${o.where}. $who can see this phone's internet address when they do."
+                    who == null && o.usable -> "Calls here can go through ${o.where}. Nobody in the room can be named as sharing it, and whoever runs it can see this phone's internet address."
+                    who == null -> "This phone does not use ${o.where}: nobody in the room can be named as sharing it."
+                    o.usable -> "Your calls here can go through ${o.where}. Whoever runs it can see this phone's internet address when they do."
                     !graph.choosesCallServers && !graph.mayUseCallServerIfNotDeclined(host!!) -> "This phone does not use ${o.where}: only a parent or carer's call server is used here."
-                    else -> "If you use ${o.where}, your calls can go through it, here and in other rooms, and $who can see this phone's internet address when they do."
+                    else -> "If you use ${o.where}, your calls can go through it, here and in other rooms, and whoever runs it can see this phone's internet address when they do."
                 }, style = MaterialTheme.typography.bodySmall)
             }
             // An adult can say yes or stop; a child can stop using a guardian's, and take that back.
