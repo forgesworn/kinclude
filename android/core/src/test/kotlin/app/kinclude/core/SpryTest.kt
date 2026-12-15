@@ -327,6 +327,32 @@ class SpryTest {
         assertTrue(node.grants.values.single().token != shared.token)
     }
 
+    @Test fun stoppingSharingWithNoGrantInHandStillRemovesTheOneTheNodeHolds() = runBlocking {
+        val pair = client.pair(SpryPairLink.parse(node.pairingLink(), node.clock))
+        val rows = ArrayList<SpryRosterRow>()
+        val published = ArrayList<dev.forgesworn.kithmoot.protocol.SpryOffer>()
+        chosen = true
+        val before = room(pair, "99".repeat(32), made = false, { rows }, published).first
+        rows += SpryRosterRow(mumPk, "d1", before.publicKey, false)
+        before.maintain()
+        assertEquals(1, node.grants.size)
+
+        // The app restarts: a fresh RoomSpry for the same room holds nothing in memory.
+        chosen = false
+        val after = room(pair, "99".repeat(32), made = false, { rows }, ArrayList()).first
+        assertTrue(after.stopSharing())
+        assertTrue("the grant the node held is gone", node.grants.isEmpty())
+
+        // And with the node away, the answer is not confirmed, not a quiet true.
+        chosen = true; room(pair, "99".repeat(32), made = false, { rows }, ArrayList()).first.maintain(); chosen = false
+        assertEquals(1, node.grants.size)
+        val again = room(pair, "99".repeat(32), made = false, { rows }, ArrayList()).first
+        node.down = true
+        assertFalse(again.stopSharing())
+        node.down = false
+        assertEquals(1, node.grants.size)
+    }
+
     @Test fun aPairingTheNodeDroppedIsSaidAndUnpairingWaitsForTheNode() = runBlocking {
         val pair = client.pair(SpryPairLink.parse(node.pairingLink(), node.clock))
         val rows = ArrayList<SpryRosterRow>()

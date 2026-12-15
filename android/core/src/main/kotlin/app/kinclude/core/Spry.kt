@@ -591,10 +591,18 @@ class RoomSpry(
      * the node did not confirm: the others may then keep access until the grant
      * runs out, and the caller must say so. A node that no longer holds the
      * grant (403) has nothing left to remove.
+     *
+     * Holding no grant in memory (after a restart, before the room's first
+     * maintain, or after asking for one failed) does not mean the node holds
+     * none: it is asked for this room's grant first, which hands back the one
+     * it has, and that is removed. False when it cannot be asked.
      */
     suspend fun stopSharing(): Boolean = lock.withLock {
         val pair = pairing() ?: return@withLock true
-        val mine = own ?: return@withLock true
+        val mine = own ?: try { client.grant(pair, roomId) } catch (e: SpryException) {
+            // 403: the node no longer holds the pairing, so it holds no grant made with it.
+            return@withLock e.status == 403
+        }
         withdrawn += mine.token
         own = null; registrar.reset()
         try { client.removeGrant(pair, mine); true } catch (e: SpryException) { e.status == 403 }
