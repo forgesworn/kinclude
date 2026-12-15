@@ -104,6 +104,12 @@ What the phone does now:
   nobody can be named (`callServerChoice`: the member, or `@` and the host
   name), for every room.
 
+A known difference, left for later and not this branch's: Kinclude's
+messaging still reads a child's guardians from the pairing list
+(`data.guardians`): whose messages are trusted (`Household.trusted`),
+forwarded messages accepted, the child's family messages sent, and two
+display names. Only call-server decisions use the signed family links.
+
 Not built: a guardian approving another host for a child, and anything
 particular to *Nearly grown*. Under the decisions above a child's phone,
 at any tier, uses only a guardian's server.
