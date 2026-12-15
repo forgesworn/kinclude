@@ -6,12 +6,14 @@ import dev.forgesworn.kithmoot.crypto.Schnorr
 import dev.forgesworn.kithmoot.crypto.hexToBytes
 import dev.forgesworn.kithmoot.protocol.Events
 import dev.forgesworn.kithmoot.protocol.NostrEvent
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
@@ -38,6 +40,7 @@ private class FakeBunker(private val relay: MemoryRelay, val secret: String? = "
     val bunker = Schnorr.publicKeyHex(bunkerSk)
     val user = Schnorr.publicKeyHex(userSk)
     var mode = "ok" // ok | refuse | authFirst | wrongKey | silent
+    val approval = CompletableDeferred<Unit>()
     val methods = mutableListOf<String>()
     val nullParams = mutableListOf<String>()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -63,7 +66,11 @@ private class FakeBunker(private val relay: MemoryRelay, val secret: String? = "
         methods += method
         if (mode == "silent") return
         if (mode == "refuse" && method != "connect" && method != "get_public_key") { reply(e.pubkey, buildJsonObject { put("id", id); put("result", ""); put("error", "not allowed") }); return }
-        if (mode == "authFirst" && method == "sign_event") reply(e.pubkey, buildJsonObject { put("id", id); put("result", "auth_url"); put("error", "https://signer.example/approve") })
+        if (mode == "authFirst" && method == "sign_event") {
+            reply(e.pubkey, buildJsonObject { put("id", id); put("result", "auth_url"); put("error", "https://signer.example/approve") })
+            // The real signer waits for approval. Two immediate replies can arrive in either order.
+            approval.await()
+        }
         val result = when (method) {
             "connect" -> if (secret == null || params.getOrNull(1) == secret) "ack" else null
             "get_public_key" -> user
@@ -143,10 +150,23 @@ class Nip46Test {
         val relay = newRelay()
         val b = FakeBunker(relay)
         val pages = mutableListOf<String>()
-        val signer = Nip46Signer.connect(BunkerLink.parse(link(b))!!, Nip46Session(Entropy.bytes(32), relay.connect(), onAuthUrl = { pages += it }))
+        val shown = CompletableDeferred<Unit>()
+        val session = Nip46Session(Entropy.bytes(32), relay.connect(), onAuthUrl = { pages += it; shown.complete(Unit) })
+        val signer = Nip46Signer.connect(BunkerLink.parse(link(b))!!, session)
         b.mode = "authFirst"
-        assertTrue(Events.verify(signer.signEvent(1, 1, emptyList(), "")))
-        assertEquals(listOf("https://signer.example/approve"), pages)
+        try {
+            withTimeout(10_000) {
+                val pending = async { signer.signEvent(1, 1, emptyList(), "") }
+                shown.await()
+                assertEquals(listOf("https://signer.example/approve"), pages)
+                assertTrue("still waiting for approval", pending.isActive)
+                b.approval.complete(Unit)
+                assertTrue(Events.verify(pending.await()))
+            }
+        } finally {
+            b.approval.cancel()
+            signer.close()
+        }
     }
 
     @Test fun aChildsSignerIsNeverAskedToSeal() = runBlocking<Unit> {
