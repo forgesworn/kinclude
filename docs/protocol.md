@@ -379,15 +379,20 @@ Whoever runs a call server sees the internet address of every phone that
 uses it: on each login, and as the relay. The member a shared server is
 named for is the one person whose devices publish the offer unmarked (a
 copy marked `relayed` names nobody; the newest descriptor from each device
-counts), or, beside another member's unmarked copy, a guardian of the
-phone's person, if exactly one; not necessarily whoever runs it, who may be
+counts); when more than one person publishes it unmarked, nobody is
+named, as in KithMoot. That is not necessarily whoever runs it, who may be
 outside the call and the room, and sees the phone's address all the same.
 An adult's phone uses another member's server, or one nobody can be named
 for, only after a one-time choice naming that member or that address, kept
 on the phone, whatever "Always relay calls" says, in family rooms and
 KithMoot rooms alike. A child's phone uses only a server one of its own
-guardians shares, by the signed family links, without asking; nothing
-else, and none nobody can be named for. It never pairs with a server of
+guardians alone publishes unmarked, by the signed family links, without
+asking; nothing else, and none nobody can be named for. There is no
+tie-break for a guardian: a guardian's own offer cannot be told from
+their client's unmarked copy of another member's, so naming the guardian
+could put a child on a server no guardian runs, with nobody asked. The
+cost is that a child's phone loses a guardian's server while an older
+client republishes it unmarked. It never pairs with a server of
 its own (one paired before is kept only to be removed), and of typed
 servers it keeps only `stun:` lines. An offer the phone may not use is
 never contacted, and a later offer does not displace the one in use while

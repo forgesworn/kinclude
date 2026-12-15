@@ -367,7 +367,6 @@ class AppGraph(private val context: Context) {
                         override fun set(value: String?) { prefs.edit().apply { if (value == null) remove("spry.owed.${room.roomId}") else putString("spry.owed.${room.roomId}", value) }.apply() }
                     },
                     ownForCalls = { !isChild },
-                    guardians = { myGuardians },
                     beforeGrant = { spryPairing?.let { leftRooms.clearFor(it, room.roomId) } ?: true },
                     held = object : app.kinclude.core.SpryGrantHeld {
                         override fun get() = prefs.getString("spry.held.${room.roomId}", null)

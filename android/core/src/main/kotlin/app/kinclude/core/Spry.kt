@@ -385,6 +385,12 @@ data class SharedCallServer(val host: String?, val where: String, val usable: Bo
  * nothing verifiable about who runs the server. KithMoot's `spryOfferHost`
  * (`media/SpryMemberRelay.kt`), unchanged, on the same inputs: the newest
  * descriptor from each device.
+ *
+ * Kinclude adds no tie-break for a guardian (decided by the owner, 15 December
+ * 2026): a guardian's own offer cannot be told from their client's unmarked
+ * copy of another member's, so naming the guardian could put a child on a
+ * server no guardian runs, with nobody asked. The cost: a child's phone loses
+ * a guardian's server while an older client republishes it unmarked.
  */
 fun spryOfferHost(descriptors: List<SpryDescriptor>, endpoint: String, token: String): String? =
     descriptors.filter { it.offer.endpoint == endpoint && it.offer.token == token && !it.offer.relayed }
@@ -398,19 +404,6 @@ fun spryOfferHost(descriptors: List<SpryDescriptor>, endpoint: String, token: St
  */
 fun callServerChoice(host: String?, where: String): String = host ?: "@$where"
 
-/**
- * Who shares an offer, for a phone with [guardians]: as KithMoot names it
- * ([spryOfferHost]); and when that names nobody because more than one person
- * publishes it unmarked, a guardian of this phone's person among them, if
- * exactly one. A guardian's own unmarked offer beats anyone else's copy of it.
- * Decided by the owner, 15 December 2026.
- */
-fun kincludeOfferHost(descriptors: List<SpryDescriptor>, endpoint: String, token: String, guardians: Set<String>): String? {
-    spryOfferHost(descriptors, endpoint, token)?.let { return it }
-    if (guardians.isEmpty()) return null
-    return descriptors.filter { it.offer.endpoint == endpoint && it.offer.token == token && !it.offer.relayed }
-        .map { it.participant }.toSet().filter { it in guardians }.singleOrNull()
-}
 
 /**
  * Where a room keeps a grant removal the node has not confirmed, as
@@ -626,8 +619,6 @@ class RoomSpry(
      * never used for a call, never put first, never shared.
      */
     private val ownForCalls: () -> Boolean = { true },
-    /** This phone's person's guardians, whose own unmarked offer names them even beside another's unmarked copy. */
-    private val guardians: () -> Set<String> = { emptySet() },
     /**
      * Run before this phone asks the node for a new grant: the app settles removals
      * owed for rooms it has left. False while one is still owed for this room, and
@@ -683,7 +674,7 @@ class RoomSpry(
         offers.entries.removeAll { it.value.first.participant in gone || it.value.first.offer.expiresAt <= t }
         val all = offers.values.map { it.first }
         all.map { it.offer }.filter { it.token !in withdrawn && it.token != own?.token }.distinctBy(::id)
-            .map { it to kincludeOfferHost(all, it.endpoint, it.token, guardians()) }
+            .map { it to spryOfferHost(all, it.endpoint, it.token) }
     }
 
     /** When an offer was last published, by any device: the newest is tried first, as KithMoot moves to the newest descriptor. */

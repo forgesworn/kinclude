@@ -29,7 +29,7 @@ run; paths under `app/src/main/kotlin/dev/forgesworn/kithmoot/`):
 |---|---|---|
 | Per-host check | `media/SpryRoomAccess.kt:193` `mayUse(host)`, rule `media/SpryMemberRelay.kt:58` `memberRelayAllowed` | Same place: `RoomSpry(mayUse = …)`, also given the server's address. **Different rule** since the owner's decisions of 15 December: `mayUseCallServer`; see below |
 | Where a choice is kept | On the device, once per host member, for every room (`SpryConsentStore`) | Same, plus a choice per address for a server nobody can be named for: `spry.consent`, entries `<me>:<host>` or `<me>:@<address>` |
-| Who "host" is | The one member whose devices publish the offer unmarked (`spryOfferHost`, `SpryMemberRelay.kt:34`), not necessarily whoever runs the server; a marked copy names nobody | `spryOfferHost` in `Spry.kt`, the same; then `kincludeOfferHost` names a guardian of the phone's person when two people publish it unmarked |
+| Who "host" is | The one member whose devices publish the offer unmarked (`spryOfferHost`, `SpryMemberRelay.kt:34`), not necessarily whoever runs the server; a marked copy names nobody | `spryOfferHost` in `Spry.kt`, the same, with no tie-break for a guardian (decided 15 December 2026) |
 | Which descriptors count | The newest from each device, a tie to the larger event id, at most 256 (`session/RoomSession.kt` `onSpryDescriptor`) | Same: `RoomSpry.onSharedOffer` (until `e680213` it kept one per member) |
 | Stop sharing | Off on the phone first, then the node; `false` if not confirmed; 403 counts as removed (`SpryRoomAccess.kt:444-466`) | Same order and answers: `RoomSpry.stopSharing`. Differs after an unconfirmed removal: see below |
 | Unpair, node unreachable | Pairing kept, "could not be unpaired" (`ui/RoomViewModel.kt:2523-2540`) | Same: `AppGraph.unpairCallServer` |
@@ -58,9 +58,6 @@ run; paths under `app/src/main/kotlin/dev/forgesworn/kithmoot/`):
 - **An adult's phone always asks** before using another member's server,
   or one nobody can be named for; KithMoot does not ask when "Always relay
   calls" is off. Decided by the owner, 15 December 2026.
-- **A guardian's own unmarked offer** is named beside another member's
-  unmarked copy, where KithMoot names nobody. Decided by the owner, 15
-  December 2026.
 - **A child's phone** does not use KithMoot's rule at all; see below.
 
 ## 1. A shared call server was taken from anyone in the room
@@ -92,9 +89,17 @@ rule on a child's phone that stood here before:
    longer does, so the reviewer's third claim is closed for that case too.
 4. **The direct-route notice** is shown whenever "Always relay calls" is
    off, not only after a call server failed.
-5. **A guardian's own unmarked offer beats anyone else's copy of it**: when
-   more than one person publishes an offer unmarked, a guardian of the
-   phone's person among them, if exactly one, is named.
+5. **No tie-break for a guardian**, as in KithMoot: when more than one
+   person publishes an offer unmarked, nobody is named, so a child's phone
+   does not use it; it uses only a server one of its guardians alone
+   publishes unmarked. The reason: a guardian's own offer cannot be told
+   from their client's unmarked copy of another member's, so naming the
+   guardian could put a child on a server no guardian runs, with nobody
+   asked. The known cost: a child's phone loses a guardian's server while
+   an older client republishes it unmarked. An adult's phone, with nobody
+   named, keys its choice by the address and is still asked first. (A
+   tie-break naming the guardian was built at `8ca096d` and taken out after
+   the second review.)
 6. **A backup keeps** "Always relay calls" and the servers the person said
    to stop using.
 7. **Leaving a room** asks the node to drop that room's grant, and an
@@ -123,8 +128,7 @@ particular to *Nearly grown*. Under the decisions above a child's phone,
 at any tier, uses only a guardian's server.
 
 Code: `core/.../Spry.kt` (`mayUseCallServer`, `callServerChoice`,
-`kincludeOfferHost`, `childTypedServers`, `RoomSpry` `ownForCalls` and
-`guardians`); `core/.../Call.kt` (the notice); `core/.../Backup.kt`;
+`spryOfferHost`, `childTypedServers`, `RoomSpry` `ownForCalls`); `core/.../Call.kt` (the notice); `core/.../Backup.kt`;
 `app/.../AppGraph.kt` (`myGuardians`, `mayUseCallServer`,
 `setUseCallServer`, `saveIceServers`, `leftRoom`);
 `app/.../ui/Chat.kt` and `ui/KithMootChat.kt` (`SharedCallServers`);
@@ -133,7 +137,7 @@ Code: `core/.../Spry.kt` (`mayUseCallServer`, `callServerChoice`,
 **Tested** (fake node and pure functions):
 `anAdultsPhoneAsksBeforeUsingAnyoneElsesServer`, `stopUsingOverridesAConsent`,
 `aChildsPhoneUsesOnlyAGuardiansServer`, `aPhoneNotKnownToBeAnAdultsIsAChilds`,
-`aGuardiansOwnUnmarkedOfferBeatsAnotherMembersCopy`,
+`aGuardianAndAnotherMemberPublishingOneOfferUnmarkedNameNobody`,
 `aChildsPhoneKeepsOnlyStunLinesTyped`,
 `aPairingOnAChildsPhoneIsKeptOnlySoItCanBeRemoved`,
 `theMakerSharesAndAMemberWhoNeverPaired…`,
@@ -415,7 +419,7 @@ Read from the code, not measured.
 
 All on one machine, with JDK 21.
 
-- **At the commit that fixes the second review's points, the full run:**
+- **At the commit that drops the guardian tie-break (after the second review), the full run:**
   `./gradlew --rerun-tasks :core:test :net:test :app:compileDebugKotlin
   :app:compileDebugAndroidTestKotlin`, with `KITHMOOT_DIR` (a KithMoot
   build at `b8cb4d95`), `KINCLUDE_SPRY_NODE` and `KINCLUDE_SPRY_RELAY` set

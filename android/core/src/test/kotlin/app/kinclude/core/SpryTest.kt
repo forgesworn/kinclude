@@ -380,16 +380,29 @@ class SpryTest {
         assertFalse("a child with no guardian uses none", mayUseCallServer(child(guardians = emptySet()), mum, at))
     }
 
-    @Test fun aGuardiansOwnUnmarkedOfferBeatsAnotherMembersCopy() {
-        val offer = dev.forgesworn.kithmoot.protocol.SpryOffer("https://$at", "t1", 9_999_999_999)
-        fun d(who: String, relayed: Boolean = false) = dev.forgesworn.kithmoot.protocol.SpryDescriptor(offer.copy(relayed = relayed), who, 1,
-            kotlinx.serialization.json.JsonArray(emptyList()), kotlinx.serialization.json.JsonArray(emptyList()), who + "-phone")
-        val both = listOf(d(mum), d(friend))
-        assertEquals("KithMoot names nobody", null, spryOfferHost(both, offer.endpoint, offer.token))
-        assertEquals("a guardian among them is named", mum, kincludeOfferHost(both, offer.endpoint, offer.token, setOf(mum)))
-        assertEquals("on a phone with no guardians, nobody", null, kincludeOfferHost(both, offer.endpoint, offer.token, emptySet()))
-        assertEquals("two guardians, nobody", null, kincludeOfferHost(both, offer.endpoint, offer.token, setOf(mum, friend)))
-        assertEquals("a marked copy beside it changes nothing", mum, kincludeOfferHost(listOf(d(mum), d(friend, relayed = true)), offer.endpoint, offer.token, emptySet()))
+    @Test fun aGuardianAndAnotherMemberPublishingOneOfferUnmarkedNameNobody() = runBlocking {
+        val rows = ArrayList<SpryRosterRow>()
+        val roomId = "3a".repeat(32)
+        val offer = client.grant(client.pair(SpryPairLink.parse(node.pairingLink(), node.clock)), roomId)
+        val guardians = setOf(mumPk)
+        val friendPk = "cc".repeat(32)
+        val sk = Entropy.bytes(32)
+        val kid = RoomSpry(client, { null }, roomId, sk, "bb".repeat(32), dev.forgesworn.kithmoot.crypto.Schnorr.publicKeyHex(sk), false, { false }, { rows },
+            { removed }, { }, { node.clock }, mayUse = { host, where -> mayUseCallServer(CallServerChooser("bb".repeat(32), false, guardians, emptySet(), emptySet()), host, where) })
+        kid.hear(offer, mumPk)
+        assertEquals("the guardian alone: named and used", listOf(SharedCallServer(mumPk, node.host, true)), kid.offered())
+
+        // Another member publishes the same offer unmarked: nobody is named, and the child's phone does not use it.
+        kid.hear(offer, friendPk)
+        assertEquals(listOf(SharedCallServer(null, node.host, false)), kid.offered())
+        assertFalse(kid.available())
+        val before = node.requests.size
+        assertTrue(kid.prepare().isEmpty())
+        assertEquals("and the node is never asked", before, node.requests.size)
+
+        // An adult's phone, nobody named: the choice is the address, and it is still asked first.
+        assertFalse(mayUseCallServer(adult(), null, node.host))
+        assertTrue(mayUseCallServer(adult(consented = setOf("@${node.host}")), null, node.host))
     }
 
     @Test fun onlyAPhoneBothRecordsCallAnAdultsIsOne() {
